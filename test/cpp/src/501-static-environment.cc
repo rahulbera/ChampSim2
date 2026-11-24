@@ -580,23 +580,41 @@ TEST_CASE("ooo_cpu.cpuN.num_contexts is consulted for every core and builds that
 
 TEST_CASE("A module with one copy of its state is refused through the environment once its core runs two contexts")
 {
-  // cbp6_tagescl64 keeps its predictor in process-wide statics (global_state)
-  // and perfect_btb declares no capability (single_context): neither can serve
-  // two hardware contexts, and each is refused at configuration time, naming
-  // the key that selected it.
-  {
-    champsim::runtime_config cfg{};
-    cfg.set("ooo_cpu.cpu0.num_contexts=2");
-    cfg.set("ooo_cpu.cpu0.branch_predictor=cbp6_tagescl64");
-    REQUIRE_THROWS_WITH(champsim::static_environment{cfg}, Catch::Matchers::ContainsSubstring("ooo_cpu.cpu0.branch_predictor"));
+  // The four cbp6 tenants keep their predictors in process-wide statics
+  // (global_state) and perfect_btb declares no capability (single_context):
+  // none can serve two hardware contexts, and each is refused at configuration
+  // time with the refusal for a context count, naming the key that selected it
+  // and the module.
+  for (const std::string name : {"cbp6_tagescl64", "cbp6_tagescl192", "cbp6_runlts_norv", "cbp6_ddtage"}) {
+    DYNAMIC_SECTION("branch_predictor = " << name)
+    {
+      champsim::runtime_config cfg{};
+      cfg.set("ooo_cpu.cpu0.num_contexts=2");
+      cfg.set("ooo_cpu.cpu0.branch_predictor=" + name);
+      REQUIRE_THROWS_WITH(champsim::static_environment{cfg},
+                          Catch::Matchers::ContainsSubstring("runtime config: ooo_cpu.cpu0.branch_predictor = " + name + ": ")
+                              && Catch::Matchers::ContainsSubstring("process-wide static storage, so it cannot serve the 2 hardware contexts of this core"));
+    }
   }
 
   {
     champsim::runtime_config cfg{};
     cfg.set("ooo_cpu.cpu0.num_contexts=2");
     cfg.set("ooo_cpu.cpu0.btb=perfect_btb");
-    REQUIRE_THROWS_WITH(champsim::static_environment{cfg}, Catch::Matchers::ContainsSubstring("ooo_cpu.cpu0.btb"));
+    REQUIRE_THROWS_WITH(champsim::static_environment{cfg}, Catch::Matchers::ContainsSubstring("runtime config: ooo_cpu.cpu0.btb = perfect_btb: ")
+                                                               && Catch::Matchers::ContainsSubstring("cannot serve the 2 hardware contexts of this core"));
   }
+}
+
+TEST_CASE("A module with per-context state is admitted through the environment with two contexts")
+{
+  // The control for the refusals above: they depend on the module, not on
+  // num_contexts = 2. ittage_32kb keeps one copy of its tables per context
+  // (per_context), so the machine builds.
+  champsim::runtime_config cfg{};
+  cfg.set("ooo_cpu.cpu0.num_contexts=2");
+  cfg.set("ooo_cpu.cpu0.btb=ittage_32kb");
+  REQUIRE_NOTHROW(champsim::static_environment{cfg});
 }
 
 TEST_CASE("The caches that translate share their stash among the contexts of their core")
