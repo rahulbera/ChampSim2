@@ -17,11 +17,13 @@
 #include "ooo_cpu.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <fmt/chrono.h>
 #include <fmt/core.h>
 #include <fmt/ranges.h>
@@ -35,6 +37,54 @@
 #include "instruction.h"
 #include "util/span.h"
 
+champsim::context_quota O3_CPU::make_quota(uint32_t cpu, std::size_t num_contexts, std::array<std::size_t, 7> sizes)
+{
+  if (num_contexts == 0 || num_contexts > champsim::defs::max_contexts) {
+    throw std::invalid_argument{fmt::format("cpu{}: {} hardware contexts requested; a core supports 1 to {}", cpu, num_contexts, champsim::defs::max_contexts)};
+  }
+
+  static constexpr std::array<std::string_view, 7> keys = {
+      "ifetch_buffer_size", "decode_buffer_size", "dib.hit_buffer_size", "dispatch_buffer_size", "rob_size", "lq_size", "sq_size"};
+
+  champsim::context_quota quota{};
+  for (std::size_t i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] % num_contexts != 0) {
+      throw std::invalid_argument{fmt::format("runtime config: ooo_cpu.cpu{}.{} = {} cannot be divided equally between {} hardware contexts; each "
+                                              "context holds a fixed quota of {} / {}, so the size must be a multiple of the context count",
+                                              cpu, keys[i], sizes[i], num_contexts, keys[i], num_contexts)};
+    }
+  }
+
+  quota.ifetch_buffer = sizes[0] / num_contexts;
+  quota.decode_buffer = sizes[1] / num_contexts;
+  quota.dib_hit_buffer = sizes[2] / num_contexts;
+  quota.dispatch_buffer = sizes[3] / num_contexts;
+  quota.rob = sizes[4] / num_contexts;
+  quota.lq = sizes[5] / num_contexts;
+  quota.sq = sizes[6] / num_contexts;
+  return quota;
+}
+
+// Per-cycle stage order and the arbitration rule each shared stage follows. With
+// one hardware context every rule reduces to the single-context walk (each stage
+// drains its context's buffer), so the `max_contexts == 1` fast paths below are
+// byte-identical to the pre-SMT core.
+//
+//   fetch .. decode              rotating start (fetch_round_robin), greedy: each
+//                                site drains its whole shared width from the
+//                                starting context before the sibling runs.
+//   dispatch                      one dispatch owner per cycle (dispatch_owner),
+//                                yielding its remaining width to the sibling only
+//                                when it dispatches nothing.
+//   schedule                      rotating start (backend_round_robin) under one
+//                                shared SCHEDULER_SIZE reservation-station cap.
+//   execute / complete            by dispatch_sequence, the core-wide age key, not
+//                                a rotating walk (oldest ready first).
+//   operate_lsq / retire          rotating start (backend_round_robin).
+//
+// The three round-robin counters (fetch_round_robin, dispatch_owner,
+// backend_round_robin) advance together, once per cycle, at the foot of this
+// method, so no stage advances one on its own.
 long O3_CPU::operate()
 {
   long progress{0};
@@ -54,8 +104,8 @@ long O3_CPU::operate()
   initialize_instruction();
 
   // Advance the front-end round-robin start and the dispatch-owner pointer once
-  // per cycle (Stage 3.4), and the back-end round-robin start once per cycle
-  // (Stage 3.5). Each budget-point wrapper reads these to decide which context a
+  // per cycle, and the back-end round-robin start once per cycle. Each
+  // budget-point wrapper reads these to decide which context a
   // shared width serves first; they must not advance per site.
   fetch_round_robin = (fetch_round_robin + 1) % contexts.size();
   dispatch_owner = (dispatch_owner + 1) % contexts.size();
@@ -83,9 +133,7 @@ void O3_CPU::begin_phase()
 
     // Record where the next phase begins
     stats_type stats;
-    stats.name = "CPU " + std::to_string(cpu);
-    if (contexts.size() > 1 && c.ctx_index.value > 0)
-      stats.name += " ctx " + std::to_string(c.ctx_index.value);
+    stats.name = champsim::context_slot{cpu, c.ctx_index.value, std::size(contexts)}.label();
     stats.begin_instrs = c.num_retired;
     stats.begin_cycles = c.begin_phase_time.time_since_epoch() / clock_period;
     c.sim_stats = stats;
@@ -134,7 +182,7 @@ void O3_CPU::initialize_instruction_impl(champsim::core_context& c, champsim::co
 {
   champsim::bandwidth instrs_to_read_this_cycle{
       std::min(champsim::bandwidth::maximum_type{fetch_bw.amount_remaining()},
-               champsim::bandwidth::maximum_type{static_cast<long>(IFETCH_BUFFER_SIZE - std::size(c.IFETCH_BUFFER))})};
+               champsim::bandwidth::maximum_type{static_cast<long>(quota.ifetch_buffer - std::size(c.IFETCH_BUFFER))})};
 
   bool stop_fetch = false;
   while (current_time >= c.fetch_resume_time && instrs_to_read_this_cycle.has_remaining() && !stop_fetch && !std::empty(c.input_queue)) {
@@ -181,7 +229,8 @@ bool O3_CPU::do_predict_branch(champsim::core_context& c, champsim::context_inde
   // handle branch prediction for all instructions as at this point we do not know if the instruction is a branch
   c.sim_stats.total_branch_types.increment(arch_instr.branch);
   auto [predicted_branch_target, always_taken] = impl_btb_prediction(arch_instr.ip, arch_instr.branch, idx, arch_instr.asid);
-  arch_instr.branch_prediction = impl_predict_branch(arch_instr.ip, predicted_branch_target, always_taken, arch_instr.branch, arch_instr.asid) || always_taken;
+  arch_instr.branch_prediction =
+      impl_predict_branch(arch_instr.ip, predicted_branch_target, always_taken, arch_instr.branch, idx, arch_instr.asid) || always_taken;
   if (!arch_instr.branch_prediction) {
     predicted_branch_target = champsim::address{};
   }
@@ -216,7 +265,7 @@ bool O3_CPU::do_predict_branch(champsim::core_context& c, champsim::context_inde
     }
 
     impl_update_btb(arch_instr.ip, arch_instr.branch_target, arch_instr.branch_taken, arch_instr.branch, idx, arch_instr.asid);
-    impl_last_branch_result(arch_instr.ip, arch_instr.branch_target, arch_instr.branch_taken, arch_instr.branch, arch_instr.asid);
+    impl_last_branch_result(arch_instr.ip, arch_instr.branch_target, arch_instr.branch_taken, arch_instr.branch, idx, arch_instr.asid);
   }
 
   return stop_fetch;
@@ -267,7 +316,7 @@ void O3_CPU::do_check_dib(ooo_model_instr& instr) { do_check_dib(ctx(), instr); 
 void O3_CPU::do_check_dib(champsim::core_context& c, ooo_model_instr& instr)
 {
   // Check DIB to see if we recently fetched this line
-  auto dib_result = c.DIB.check_hit({instr.ip, instr.asid});
+  auto dib_result = DIB.check_hit({instr.ip, instr.asid});
 
   // Every instruction is checked exactly once -- `dib_checked` below gates
   // re-entry -- so this is the only site that charges a DIB lookup, and the
@@ -329,7 +378,7 @@ long O3_CPU::fetch_instruction()
       l1i_req_begin = std::find_if(l1i_req_end, std::end(ctx().IFETCH_BUFFER), fetch_ready);
     }
   } else {
-    // Stage 3.4: share L1I_BANDWIDTH across contexts with a rotating start,
+    // Share L1I_BANDWIDTH across contexts with a rotating start,
     // work-conserving like the other fetch-budget sites.
     champsim::bandwidth l1i_bw{L1I_BANDWIDTH};
     for (std::size_t i = 0; i < contexts.size() && l1i_bw.has_remaining(); ++i) {
@@ -404,8 +453,8 @@ long O3_CPU::promote_to_decode_impl(champsim::core_context& c, champsim::bandwid
 
   champsim::bandwidth available_fetch_bandwidth{
       std::min(champsim::bandwidth::maximum_type{fetch_bw.amount_remaining()},
-               std::min(champsim::bandwidth::maximum_type{static_cast<long>(DIB_HIT_BUFFER_SIZE - std::size(c.DIB_HIT_BUFFER))},
-                        champsim::bandwidth::maximum_type{static_cast<long>(DECODE_BUFFER_SIZE - std::size(c.DECODE_BUFFER))}))};
+               std::min(champsim::bandwidth::maximum_type{static_cast<long>(quota.dib_hit_buffer - std::size(c.DIB_HIT_BUFFER))},
+                        champsim::bandwidth::maximum_type{static_cast<long>(quota.decode_buffer - std::size(c.DECODE_BUFFER))}))};
 
   auto fetched_check_end = std::find_if(std::begin(c.IFETCH_BUFFER), std::end(c.IFETCH_BUFFER), [](const ooo_model_instr& x) { return !x.fetch_completed; });
   // find the first not fetch completed
@@ -467,7 +516,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
   // and this context's remaining dispatch-buffer space.
   champsim::bandwidth available_dib_inorder_bandwidth{
       std::min(champsim::bandwidth::maximum_type{inorder_bw.amount_remaining()},
-               champsim::bandwidth::maximum_type{static_cast<long>(DISPATCH_BUFFER_SIZE - std::size(c.DISPATCH_BUFFER))})};
+               champsim::bandwidth::maximum_type{static_cast<long>(quota.dispatch_buffer - std::size(c.DISPATCH_BUFFER))})};
 
   // conditions choose how many instructions sent to dispatch_buffer
   while (dib_hit_buffer_end != std::end(c.DIB_HIT_BUFFER) && decode_buffer_end != std::end(c.DECODE_BUFFER) && available_dib_inorder_bandwidth.has_remaining()
@@ -486,7 +535,8 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
     dib_hit_buffer_end++;
     available_dib_inorder_bandwidth.consume();
   }
-  while (decode_buffer_end != std::end(c.DECODE_BUFFER) && available_dib_inorder_bandwidth.has_remaining() && decode_bw.has_remaining() && is_ready(*decode_buffer_end)
+  while (decode_buffer_end != std::end(c.DECODE_BUFFER) && available_dib_inorder_bandwidth.has_remaining() && decode_bw.has_remaining()
+         && is_ready(*decode_buffer_end)
          && (dib_hit_buffer_end == std::end(c.DIB_HIT_BUFFER) || ooo_model_instr::program_order(*decode_buffer_end, *dib_hit_buffer_end))) {
     decode_buffer_end++;
     available_dib_inorder_bandwidth.consume();
@@ -545,23 +595,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
 
 void O3_CPU::do_dib_update(const ooo_model_instr& instr) { do_dib_update(ctx(), instr); }
 
-void O3_CPU::do_dib_update(champsim::core_context& c, const ooo_model_instr& instr) { c.DIB.fill({instr.ip, instr.asid}); }
-
-std::size_t O3_CPU::rob_capacity() const
-{
-  // Single entry point for the ROB partition policy. Only `equal` exists today:
-  // each context gets a fixed ROB_SIZE / num_contexts quota, so the aggregate
-  // in-flight ROB entries across contexts can never exceed the core's one
-  // ROB_SIZE budget (total-capacity conservation -- Stage 5.2b). With one
-  // context this is exactly ROB_SIZE, so single-context output is unchanged.
-  // A future dynamic-sharing policy (idle-quota reclamation, watermarks) plugs in
-  // here as a new champsim::rob_partition value and a new case, nowhere else.
-  switch (rob_partition_) {
-    case champsim::rob_partition::equal:
-      return ROB_SIZE / contexts.size();
-  }
-  return ROB_SIZE; // unreachable: rob_partition_ is validated to `equal` at construction
-}
+void O3_CPU::do_dib_update(champsim::core_context& /*c*/, const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.asid}); }
 
 long O3_CPU::dispatch_instruction()
 {
@@ -590,16 +624,16 @@ long O3_CPU::dispatch_instruction_impl(champsim::core_context& c, champsim::band
   const long before = dispatch_bw.amount_consumed();
 
   // dispatch DISPATCH_WIDTH instructions into the ROB
-  while (dispatch_bw.has_remaining() && !std::empty(c.DISPATCH_BUFFER) && c.DISPATCH_BUFFER.front().ready_time <= current_time && std::size(c.ROB) != rob_capacity()
+  while (dispatch_bw.has_remaining() && !std::empty(c.DISPATCH_BUFFER) && c.DISPATCH_BUFFER.front().ready_time <= current_time && std::size(c.ROB) != quota.rob
          && ((std::size_t)std::count_if(std::begin(c.LQ), std::end(c.LQ), [](const auto& lq_entry) { return !lq_entry.has_value(); })
              >= std::size(c.DISPATCH_BUFFER.front().source_memory))
-         && ((std::size(c.DISPATCH_BUFFER.front().destination_memory) + std::size(c.SQ)) <= SQ_SIZE)) {
+         && ((std::size(c.DISPATCH_BUFFER.front().destination_memory) + std::size(c.SQ)) <= quota.sq)) {
     c.ROB.push_back(std::move(c.DISPATCH_BUFFER.front()));
     c.DISPATCH_BUFFER.pop_front();
     do_memory_scheduling(c, c.ROB.back());
 
-    // Stamp the core-wide age key. instr_id cannot order across contexts (each
-    // trace restarts it at 0); this monotonic counter is the one such key.
+    // Stamp the core-wide age key. instr_id is process-unique but does not order
+    // dispatch time across contexts; this monotonic counter is the one such key.
     c.ROB.back().dispatch_sequence = next_dispatch_sequence++;
 
     dispatch_bw.consume();
@@ -619,61 +653,6 @@ void O3_CPU::throw_register_file_too_small(const ooo_model_instr& instr, unsigne
       "hold every architectural register the trace uses, plus the registers one instruction renames.",
       cpu, REGISTER_FILE_SIZE, instr.instr_id, needed, needed == 1 ? "" : "s", free, REGISTER_FILE_SIZE - free)};
 }
-
-void O3_CPU::throw_register_file_too_small_smt(const ooo_model_instr& instr, unsigned long needed, unsigned long total_need) const
-{
-  const auto free = shared_prf->count_free_registers();
-  throw std::runtime_error{fmt::format(
-      "runtime config: ooo_cpu.cpu{}.register_file_size = {} is too small for this trace: the oldest instruction (instr_id {}) needs {} register{} to "
-      "rename, with {} free; the other {} hold architectural registers the trace has already used. {} contexts together need {} more register{} to "
-      "rename their oldest unscheduled instructions, so the file must hold at least {} + {} = {}; with no instruction in flight nothing can free a "
-      "register, and no context can proceed.",
-      cpu, REGISTER_FILE_SIZE, instr.instr_id, needed, needed == 1 ? "" : "s", free, REGISTER_FILE_SIZE - free, contexts.size(), total_need,
-      total_need == 1 ? "" : "s", REGISTER_FILE_SIZE - free, total_need, (REGISTER_FILE_SIZE - free) + total_need)};
-}
-
-namespace
-{
-// Upper bound on need_k: NUM_INSTR_SOURCES distinct unmapped sources plus
-// NUM_INSTR_DESTINATIONS destinations. The bound holds only because "need =
-// distinct unmapped sources + destinations" is rename's billing rule; constexpr
-// tracks a change to the NUM_INSTR_* constants but cannot track a change to that
-// *semantic* -- if rename's register accounting itself ever changes, this bound
-// (and the deadlock floor N >= C + sum(need_k) that rests on it) silently breaks
-// and must be revisited. It guards the constants, not the rule.
-constexpr unsigned long max_need = NUM_INSTR_SOURCES + NUM_INSTR_DESTINATIONS;
-
-// The physical registers one rename consumes for a single unscheduled
-// instruction: each distinct source register not yet mapped in the context's
-// RAT, plus every destination. This is exactly the quantity the scheduler's
-// per-candidate gate computes; factored out so the sibling-reservation pass can
-// ask it of a context it is not currently scheduling.
-unsigned long rename_need(const champsim::core_context& c, const ooo_model_instr& instr)
-{
-  const auto& sources = instr.source_registers;
-  unsigned long sources_to_allocate = 0;
-  for (auto src_it = std::begin(sources); src_it != std::end(sources); ++src_it) {
-    if (!c.isAllocated(*src_it) && std::find(std::begin(sources), src_it, *src_it) == src_it)
-      ++sources_to_allocate;
-  }
-  return sources_to_allocate + instr.destination_registers.size();
-}
-
-// A context's dynamic waterline (need_k): the rename requirement of its oldest
-// unscheduled instruction -- the one gating its in-order retirement -- or 0 if it
-// has none. Recomputed every scheduling round, so it tracks the context's
-// committed set as that set grows.
-unsigned long context_need(const champsim::core_context& c)
-{
-  for (const auto& instr : c.ROB)
-    if (!instr.scheduled) {
-      const auto need = rename_need(c, instr);
-      CHAMPSIM_ASSERT(need <= max_need);
-      return need;
-    }
-  return 0;
-}
-} // namespace
 
 long O3_CPU::schedule_instruction()
 {
@@ -717,65 +696,58 @@ long O3_CPU::schedule_instruction()
 
     return progress;
   } else {
-    // Shared scheduler (Stage 3.5): SCHEDULER_SIZE is the reservation-station
+    // Shared scheduler: SCHEDULER_SIZE is the reservation-station
     // capacity, i.e. the aggregate count of instructions scheduled but not yet
     // executed. The per-cycle search budget the single-context path uses only
     // bounds this count there; across contexts a shared scan budget would let
     // two threads each fill the window, doubling it. So the gate is the live
     // occupancy itself: schedule only while the shared count is below capacity.
+    // scheduler_occupancy is that count, kept by do_scheduling and do_execution.
+    // The assertion below recounts it from the ROBs once per cycle; a build
+    // without assertions never walks them.
     const long capacity = champsim::to_underlying(SCHEDULER_SIZE);
-    long occupied = 0;
-    for (const auto& c : contexts)
-      occupied += static_cast<long>(std::count_if(std::begin(c.ROB), std::end(c.ROB), [](const auto& x) { return x.scheduled && !x.executed; }));
-
-    // Per-context rename waterline (Stage 5.1): reserve each sibling's next
-    // rename so no context can drain the shared pool past the point where its
-    // sibling can no longer schedule its oldest instruction. need[c] is context
-    // c's current requirement and total_need their sum. Both are snapshotted once
-    // for the whole round -- safe because a context's need changes only when that
-    // context itself renames (advancing its own ROB head), and this round renames
-    // only the contexts it schedules, never their sibling's RAT or ROB. Anyone
-    // who later interleaves renames across contexts inside one round breaks that
-    // assumption and must recompute sibling_need, not trust the snapshot.
-    std::array<unsigned long, champsim::defs::max_contexts> need{};
-    unsigned long total_need = 0;
-    for (std::size_t k = 0; k < contexts.size(); ++k) {
-      need[k] = context_need(contexts[k]);
-      total_need += need[k];
-    }
 
     long progress = 0;
-    for (std::size_t i = 0; i < contexts.size() && occupied < capacity; ++i) {
+    for (std::size_t i = 0; i < contexts.size() && scheduler_occupancy < capacity; ++i) {
       const std::size_t c = (backend_round_robin + i) % contexts.size();
-      const unsigned long sibling_need = total_need - need[c];
-      progress += schedule_instruction_impl(contexts[c], occupied, capacity, sibling_need);
+      progress += schedule_instruction_impl(contexts[c], capacity);
     }
 
     // L2 occupancy invariant, asserted every cycle: the shared reservation
     // station can never hold more than SCHEDULER_SIZE scheduled-not-executed
     // instructions, however the arbitration interleaves the contexts.
-    long scheduled_not_executed = 0;
-    for (const auto& c : contexts)
-      scheduled_not_executed += static_cast<long>(std::count_if(std::begin(c.ROB), std::end(c.ROB), [](const auto& x) { return x.scheduled && !x.executed; }));
-    CHAMPSIM_ASSERT(scheduled_not_executed <= champsim::to_underlying(SCHEDULER_SIZE));
+    CHAMPSIM_ASSERT(scheduler_occupancy == count_scheduled_not_executed());
+    CHAMPSIM_ASSERT(scheduler_occupancy <= capacity);
 
     return progress;
   }
 }
 
-long O3_CPU::schedule_instruction_impl(champsim::core_context& c, long& occupied, long capacity, unsigned long sibling_need)
+long O3_CPU::count_scheduled_not_executed() const
+{
+  long count = 0;
+  for (const auto& c : contexts) {
+    count += static_cast<long>(std::count_if(std::begin(c.ROB), std::end(c.ROB), [](const auto& x) { return x.scheduled && !x.executed; }));
+  }
+  return count;
+}
+
+long O3_CPU::schedule_instruction_impl(champsim::core_context& c, long capacity)
 {
   // Renaming stays in program order: the walk stops at the first instruction the
   // free registers cannot cover. The register shortage stops only this context's
   // walk; with a single context the oldest instruction cannot free a register
   // and only a retiring write would, so it is a config error and throws. With a
   // sibling, that sibling may retire and free one, so this context just waits.
-  // sibling_need is the rename requirement reserved for every other context (the
-  // Stage 5.1 waterline): free must cover this instruction *and* each sibling's
-  // next rename, so no context can starve its siblings out of the shared pool.
   int progress{0};
-  for (auto rob_it = std::begin(c.ROB); rob_it != std::end(c.ROB) && occupied < capacity; ++rob_it) {
+  for (auto rob_it = std::begin(c.ROB); rob_it != std::end(c.ROB) && scheduler_occupancy < capacity; ++rob_it) {
     if (!rob_it->scheduled && rob_it->ready_time <= current_time) {
+      // The free-register rename gate applies only to instructions being
+      // renamed this cycle. An already-scheduled instruction has claimed its
+      // registers, so evaluating the gate against it (and breaking when free
+      // registers fall below its destination count) wrongly blocks scheduling.
+      // Renaming maps an unmapped source on its first read, so a repeat of it
+      // allocates nothing: count each unmapped source register once.
       const auto& sources = rob_it->source_registers;
       unsigned long sources_to_allocate = 0;
       for (auto src_it = std::begin(sources); src_it != std::end(sources); ++src_it) {
@@ -783,33 +755,14 @@ long O3_CPU::schedule_instruction_impl(champsim::core_context& c, long& occupied
           ++sources_to_allocate;
         }
       }
-      if (shared_prf->count_free_registers() < (sources_to_allocate + rob_it->destination_registers.size() + sibling_need)) {
-        if (rob_it == std::begin(c.ROB)) {
-          // Stage 5.1b: this context's oldest instruction cannot rename, so this
-          // context can retire nothing. A register is freed only when a retiring
-          // superseding write recycles it, so the stall is a config error unless a
-          // sibling still has an instruction in flight that may retire and free
-          // one. Any scheduled instruction anywhere is in flight (renamed but not
-          // yet retired), so its absence is the criterion for "no one can free".
-          const bool any_in_flight = std::any_of(std::begin(contexts), std::end(contexts), [](const auto& ctx) {
-            return std::any_of(std::begin(ctx.ROB), std::end(ctx.ROB), [](const auto& x) { return x.scheduled; });
-          });
-          if (!any_in_flight) {
-            if (contexts.size() == 1) {
-              throw_register_file_too_small(*rob_it, sources_to_allocate + rob_it->destination_registers.size());
-            } else {
-              unsigned long total_need = 0;
-              for (const auto& ctx : contexts)
-                total_need += context_need(ctx);
-              throw_register_file_too_small_smt(*rob_it, sources_to_allocate + rob_it->destination_registers.size(), total_need);
-            }
-          }
+      if (shared_prf->count_free_registers() < (sources_to_allocate + rob_it->destination_registers.size())) {
+        if (rob_it == std::begin(c.ROB) && contexts.size() == 1) {
+          throw_register_file_too_small(*rob_it, sources_to_allocate + rob_it->destination_registers.size());
         }
         break;
       }
-      do_scheduling(c, *rob_it);
+      do_scheduling(c, *rob_it); // counts it into scheduler_occupancy
       ++progress;
-      ++occupied;
     }
   }
 
@@ -831,6 +784,9 @@ void O3_CPU::do_scheduling(champsim::core_context& c, ooo_model_instr& instr)
     dreg = c.rename_dest_register(dreg, instr.instr_id);
   }
 
+  if (!instr.scheduled && !instr.executed) {
+    ++scheduler_occupancy;
+  }
   instr.scheduled = true;
 }
 
@@ -840,14 +796,23 @@ long O3_CPU::execute_instruction()
     champsim::bandwidth exec_bw{EXEC_WIDTH};
     return execute_instruction_impl(ctx(), exec_bw);
   } else {
-    // Shared scheduler (Stage 3.5): issue by global age, not by a rotating
+    // Shared scheduler: issue by global age, not by a rotating
     // per-context walk. The reservation station is shared, so this cycle's
     // EXEC_WIDTH issue slots go to the globally oldest ready instructions,
-    // keyed on dispatch_sequence -- the core-wide age key. instr_id cannot
-    // order across contexts (it restarts at 0 in each trace); with a single
-    // context dispatch_sequence is monotone with ROB position, so this loop
+    // keyed on dispatch_sequence -- the core-wide age key. instr_id is
+    // process-unique but does not order dispatch time across contexts; with a
+    // single context dispatch_sequence is monotone with ROB position, so this loop
     // reduces to the single-context in-order walk bit-for-bit.
     champsim::bandwidth exec_bw{EXEC_WIDTH};
+    // With one context that walk is taken at run time as well: the loop below
+    // restarts at the ROB head for every issue slot. Issuing an instruction
+    // changes no other entry's readiness (do_execution writes only that
+    // instruction and its own LSQ entries, and no register becomes valid until
+    // completion), so the oldest ready entry after an issue is the next ready
+    // one in ROB order, and the walk issues what the loop would.
+    if (contexts.size() == 1)
+      return execute_instruction_impl(contexts.front(), exec_bw);
+
     long progress = 0;
     while (exec_bw.has_remaining()) {
       champsim::core_context* best_c = nullptr;
@@ -858,7 +823,7 @@ long O3_CPU::execute_instruction()
         for (auto& instr : c.ROB) {
           if (instr.scheduled && !instr.executed && instr.ready_time <= current_time
               && std::all_of(std::begin(instr.source_registers), std::end(instr.source_registers),
-                             [this](auto srcreg) { return shared_prf->isValid(srcreg); })) {
+                             [&alloc = std::as_const(*shared_prf)](auto srcreg) { return alloc.isValid(srcreg); })) {
             if (instr.dispatch_sequence < best_seq) {
               best_c = &c;
               best = &instr;
@@ -886,7 +851,7 @@ long O3_CPU::execute_instruction_impl(champsim::core_context& c, champsim::bandw
   for (auto rob_it = std::begin(c.ROB); rob_it != std::end(c.ROB) && exec_bw.has_remaining(); ++rob_it) {
     if (rob_it->scheduled && !rob_it->executed && rob_it->ready_time <= current_time) {
       bool ready = std::all_of(std::begin(rob_it->source_registers), std::end(rob_it->source_registers),
-                               [this](auto srcreg) { return shared_prf->isValid(srcreg); });
+                               [&alloc = std::as_const(*shared_prf)](auto srcreg) { return alloc.isValid(srcreg); });
       if (ready) {
         do_execution(c, *rob_it);
         exec_bw.consume();
@@ -901,6 +866,9 @@ void O3_CPU::do_execution(ooo_model_instr& instr) { do_execution(ctx(), instr); 
 
 void O3_CPU::do_execution(champsim::core_context& c, ooo_model_instr& instr)
 {
+  if (instr.scheduled && !instr.executed) {
+    --scheduler_occupancy;
+  }
   instr.executed = true;
   instr.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : EXEC_LATENCY);
 
@@ -944,7 +912,7 @@ void O3_CPU::do_memory_scheduling(champsim::core_context& c, ooo_model_instr& in
     });
     if (sq_it != std::end(c.SQ) && sq_it->virtual_address == smem) {
       CHAMPSIM_ASSERT(sq_it->asid == instr.asid); // store-to-load forwarding must stay within one address space
-      if (sq_it->fetch_issued) { // Store already executed
+      if (sq_it->fetch_issued) {                  // Store already executed
         (*q_entry)->finish(instr);
         q_entry->reset();
       } else {
@@ -998,9 +966,9 @@ long O3_CPU::operate_lsq_impl(champsim::core_context& c, champsim::bandwidth& st
   };
 
   auto unfetched_begin = std::partition_point(std::begin(c.SQ), std::end(c.SQ), [](const auto& x) { return x.fetch_issued; });
-  auto [fetch_begin, fetch_end] = champsim::get_span_p(unfetched_begin, std::end(c.SQ),
-                                                       champsim::bandwidth{champsim::bandwidth::maximum_type{store_bw.amount_remaining()}},
-                                                       [time = current_time](const auto& x) { return !x.fetch_issued && x.ready_time <= time; });
+  auto [fetch_begin, fetch_end] =
+      champsim::get_span_p(unfetched_begin, std::end(c.SQ), champsim::bandwidth{champsim::bandwidth::maximum_type{store_bw.amount_remaining()}},
+                           [time = current_time](const auto& x) { return !x.fetch_issued && x.ready_time <= time; });
   store_bw.consume(std::distance(fetch_begin, fetch_end));
   std::for_each(fetch_begin, fetch_end, [time = current_time, this, &c](auto& sq_entry) {
     this->do_finish_store(c, sq_entry);
@@ -1072,10 +1040,13 @@ bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
   data_packet.ip = lq_entry.ip;
   data_packet.asid[0] = lq_entry.asid[0];
   data_packet.asid[1] = lq_entry.asid[1];
-  // The load names itself as the only waiter on this request. The returned block
-  // echoes this token end-to-end, so handle_memory_return can complete exactly
-  // this LQ entry, even when another address space's load shares the same
-  // virtual block. This is independent of instr_depend_on_me, which stays the
+  // The load names itself as the only waiter on this request, and the memory
+  // system echoes the token end-to-end. Nothing reads it yet:
+  // handle_memory_return completes every issued LQ entry, in every context,
+  // whose virtual block and asid match (master's same-block broadcast), and
+  // completing only the named waiter would change one-context results. The id
+  // comes from a per-context counter, so it is unique only within this context.
+  // This is independent of instr_depend_on_me, which stays the
   // instruction-fetch dependency set.
   data_packet.load_waiters = {lq_entry.load_waiter_id};
 
@@ -1099,7 +1070,7 @@ void O3_CPU::do_complete_execution(champsim::core_context& c, ooo_model_instr& i
   // analogue of CBP6's execute-time update (cbp2025/lib/uarchsim.cc:352);
   // ChampSim's own last_branch_result already fired for it back at fetch.
   if (instr.is_branch) {
-    impl_branch_execute_resolve(instr.instr_id, instr.ip, instr.branch_target, instr.branch_taken, instr.branch, instr.asid);
+    impl_branch_execute_resolve(instr.instr_id, instr.ip, instr.branch_target, instr.branch_taken, instr.branch, c.ctx_index, instr.asid);
   }
 
   // Deliver the value this instruction's destination register received, where
@@ -1149,11 +1120,18 @@ long O3_CPU::complete_inflight_instruction()
     champsim::bandwidth complete_bw{EXEC_WIDTH};
     return complete_inflight_instruction_impl(ctx(), complete_bw);
   } else {
-    // Shared scheduler (Stage 3.5): complete by global age, mirroring execute's
+    // Shared scheduler: complete by global age, mirroring execute's
     // oldest-first issue. The writeback width is shared, so the globally oldest
     // executed instruction completes first, keyed on dispatch_sequence. With a
     // single context this is the in-order walk bit-for-bit.
     champsim::bandwidth complete_bw{EXEC_WIDTH};
+    // With one context that walk is taken at run time as well, for the reason
+    // execute_instruction gives: completing an instruction changes no other
+    // entry's eligibility. The branch hooks do_complete_execution calls touch
+    // no ROB entry in any shipped module.
+    if (contexts.size() == 1)
+      return complete_inflight_instruction_impl(contexts.front(), complete_bw);
+
     long progress = 0;
     while (complete_bw.has_remaining()) {
       champsim::core_context* best_c = nullptr;
@@ -1208,8 +1186,10 @@ long O3_CPU::handle_memory_return()
       auto& l1i_entry = L1I_bus.lower_level->returned.front();
 
       while (fetch_bw.has_remaining() && !l1i_entry.instr_depend_on_me.empty()) {
-        auto fetched = std::find_if(std::begin(ctx().IFETCH_BUFFER), std::end(ctx().IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
-        if (fetched != std::end(ctx().IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address} && fetched->fetch_issued) {
+        auto fetched =
+            std::find_if(std::begin(ctx().IFETCH_BUFFER), std::end(ctx().IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
+        if (fetched != std::end(ctx().IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address}
+            && fetched->fetch_issued) {
           CHAMPSIM_ASSERT(fetched->asid[0] == l1i_entry.asid[0] && fetched->asid[1] == l1i_entry.asid[1]); // fetch completion stays within one address space
           fetched->fetch_completed = true;
           fetch_bw.consume();
@@ -1230,7 +1210,7 @@ long O3_CPU::handle_memory_return()
       }
     }
   } else {
-    // Stage 3.4: a returned L1I line names its dependents by instr_id, which may
+    // A returned L1I line names its dependents by instr_id, which may
     // live in any context's IFETCH_BUFFER; search them all. FETCH_WIDTH and
     // L1I_BANDWIDTH stay shared across contexts.
     for (champsim::bandwidth fetch_bw{FETCH_WIDTH}, l1i_bw{L1I_BANDWIDTH};
@@ -1240,8 +1220,10 @@ long O3_CPU::handle_memory_return()
       while (fetch_bw.has_remaining() && !l1i_entry.instr_depend_on_me.empty()) {
         bool matched = false;
         for (auto& c : contexts) {
-          auto fetched = std::find_if(std::begin(c.IFETCH_BUFFER), std::end(c.IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
-          if (fetched != std::end(c.IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address} && fetched->fetch_issued) {
+          auto fetched =
+              std::find_if(std::begin(c.IFETCH_BUFFER), std::end(c.IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
+          if (fetched != std::end(c.IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address}
+              && fetched->fetch_issued) {
             CHAMPSIM_ASSERT(fetched->asid[0] == l1i_entry.asid[0] && fetched->asid[1] == l1i_entry.asid[1]); // fetch completion stays within one address space
             fetched->fetch_completed = true;
             matched = true;
@@ -1276,9 +1258,8 @@ long O3_CPU::handle_memory_return()
     // before Stage 3). Each load and its ROB entry live in the same context.
     for (auto& c : contexts) {
       for (auto& lq_entry : c.LQ) {
-        if (lq_entry.has_value() && lq_entry->fetch_issued
-            && champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address} && lq_entry->asid[0] == l1d_it->asid[0]
-            && lq_entry->asid[1] == l1d_it->asid[1]) {
+        if (lq_entry.has_value() && lq_entry->fetch_issued && champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address}
+            && lq_entry->asid[0] == l1d_it->asid[0] && lq_entry->asid[1] == l1d_it->asid[1]) {
           lq_entry->finish(std::begin(c.ROB), std::end(c.ROB));
           lq_entry.reset();
           ++progress;
@@ -1312,9 +1293,9 @@ long O3_CPU::retire_rob()
 
 long O3_CPU::retire_rob_impl(champsim::core_context& c, champsim::bandwidth& retire_bw)
 {
-  auto [retire_begin, retire_end] = champsim::get_span_p(std::cbegin(c.ROB), std::cend(c.ROB),
-                                                         champsim::bandwidth{champsim::bandwidth::maximum_type{retire_bw.amount_remaining()}},
-                                                         [](const auto& x) { return x.completed; });
+  auto [retire_begin, retire_end] =
+      champsim::get_span_p(std::cbegin(c.ROB), std::cend(c.ROB), champsim::bandwidth{champsim::bandwidth::maximum_type{retire_bw.amount_remaining()}},
+                           [](const auto& x) { return x.completed; });
   CHAMPSIM_ASSERT(std::distance(retire_begin, retire_end) >= 0); // end succeeds begin
   if constexpr (champsim::debug_print) {
     std::for_each(retire_begin, retire_end, [cycle = current_time.time_since_epoch() / clock_period](const auto& x) {
@@ -1325,6 +1306,11 @@ long O3_CPU::retire_rob_impl(champsim::core_context& c, champsim::bandwidth& ret
   // commit register writes to backend RAT
   // and recycle the old physical registers
   for (auto rob_it = retire_begin; rob_it != retire_end; ++rob_it) {
+    // The core completes only executed instructions, so a simulation never takes
+    // this branch; a test can retire one it marked completed by hand (300 does).
+    if (rob_it->scheduled && !rob_it->executed) {
+      --scheduler_occupancy;
+    }
     for (auto dreg : rob_it->destination_registers) {
       c.retire_dest_register(dreg);
     }
@@ -1346,9 +1332,9 @@ void O3_CPU::impl_initialize_branch_predictor() const { branch_module_pimpl->imp
 void O3_CPU::impl_branch_predictor_final_stats() const { branch_module_pimpl->impl_branch_predictor_final_stats(); }
 
 void O3_CPU::impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type,
-                                         champsim::address_space_id asid) const
+                                         champsim::context_index context, champsim::address_space_id asid) const
 {
-  branch_module_pimpl->impl_branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type, asid);
+  branch_module_pimpl->impl_branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type, context, asid);
 }
 
 void O3_CPU::impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) const
@@ -1361,15 +1347,16 @@ void O3_CPU::impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint6
   branch_module_pimpl->impl_branch_execute_notify(instr_id, has_value, value);
 }
 
-void O3_CPU::impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::address_space_id asid) const
+void O3_CPU::impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::context_index context,
+                                     champsim::address_space_id asid) const
 {
-  branch_module_pimpl->impl_last_branch_result(ip, target, taken, branch_type, asid);
+  branch_module_pimpl->impl_last_branch_result(ip, target, taken, branch_type, context, asid);
 }
 
 bool O3_CPU::impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type,
-                                 champsim::address_space_id asid) const
+                                 champsim::context_index context, champsim::address_space_id asid) const
 {
-  return branch_module_pimpl->impl_predict_branch(ip, predicted_target, always_taken, branch_type, asid);
+  return branch_module_pimpl->impl_predict_branch(ip, predicted_target, always_taken, branch_type, context, asid);
 }
 
 void O3_CPU::impl_initialize_btb() const { btb_module_pimpl->impl_initialize_btb(); }
@@ -1390,23 +1377,45 @@ std::pair<champsim::address, bool> O3_CPU::impl_btb_prediction(champsim::address
 void O3_CPU::print_deadlock()
 {
   fmt::print("DEADLOCK! CPU {} cycle {}\n", cpu, current_time.time_since_epoch() / clock_period);
+  const bool several = contexts.size() > 1;
+
+  auto label = [&](std::size_t ctx, std::string_view kind) {
+    std::string out = "cpu" + std::to_string(cpu);
+    if (several)
+      out += "_ctx" + std::to_string(ctx);
+    out += "_";
+    out += kind;
+    return out;
+  };
 
   auto instr_pack = [period = clock_period, this](const auto& entry) {
-return std::tuple{entry.instr_id, entry.fetch_issued, entry.fetch_completed, entry.scheduled, entry.executed, entry.completed,
+    return std::tuple{entry.instr_id, entry.fetch_issued, entry.fetch_completed, entry.scheduled, entry.executed, entry.completed,
                       // Until do_scheduling renames an entry its operands are architectural IDs.
                       entry.scheduled ? std::to_string(shared_prf->count_reg_dependencies(entry)) : std::string{"-"},
                       entry.num_mem_ops() - entry.completed_mem_ops, entry.ready_time.time_since_epoch() / period};
   };
   std::string_view instr_fmt{
       "instr_id: {} fetch_issued: {} fetch_completed: {} scheduled: {} executed: {} completed: {} num_reg_dependent: {} num_mem_ops: {} event: {}"};
-  champsim::range_print_deadlock(ctx().IFETCH_BUFFER, "cpu" + std::to_string(cpu) + "_IFETCH", instr_fmt, instr_pack);
-  champsim::range_print_deadlock(ctx().DECODE_BUFFER, "cpu" + std::to_string(cpu) + "_DECODE", instr_fmt, instr_pack);
-  champsim::range_print_deadlock(ctx().DISPATCH_BUFFER, "cpu" + std::to_string(cpu) + "_DISPATCH", instr_fmt, instr_pack);
-  champsim::range_print_deadlock(ctx().ROB, "cpu" + std::to_string(cpu) + "_ROB", instr_fmt, instr_pack);
+  for (std::size_t ctx = 0; ctx < contexts.size(); ++ctx) {
+    auto& c = contexts[ctx];
+    champsim::range_print_deadlock(c.IFETCH_BUFFER, label(ctx, "IFETCH"), instr_fmt, instr_pack);
+    champsim::range_print_deadlock(c.DECODE_BUFFER, label(ctx, "DECODE"), instr_fmt, instr_pack);
+    champsim::range_print_deadlock(c.DISPATCH_BUFFER, label(ctx, "DISPATCH"), instr_fmt, instr_pack);
+    champsim::range_print_deadlock(c.ROB, label(ctx, "ROB"), instr_fmt, instr_pack);
+  }
 
-  // print the RATs, then the occupied physical registers
-  ctx().print_deadlock();
-  shared_prf->print_deadlock();
+  // print each context's RATs (labelled only with several), then the full-file
+  // warning once, then every physical register once.
+  for (std::size_t ctx = 0; ctx < contexts.size(); ++ctx) {
+    if (several)
+      fmt::print("cpu{}_ctx{}_RAT\n", cpu, ctx);
+    contexts[ctx].print_deadlock();
+  }
+  if (shared_prf->count_free_registers() == 0) {
+    fmt::print("\n**WARNING!! WARNING!!** THE PHYSICAL REGISTER FILE IS COMPLETELY OCCUPIED.\n");
+    fmt::print("It is extremely likely your register file size is too small.\n");
+  }
+  shared_prf->print_deadlock(several);
 
   // print LQ entry
   auto lq_pack = [period = clock_period](const auto& entry) {
@@ -1430,8 +1439,11 @@ return std::tuple{entry.instr_id, entry.fetch_issued, entry.fetch_completed, ent
     return std::tuple{entry.instr_id, entry.virtual_address, entry.fetch_issued, entry.ready_time.time_since_epoch() / period, depend_ids};
   };
   std::string_view sq_fmt{"instr_id: {} address: {} fetch_issued: {} event_cycle: {} LQ waiting: {}"};
-  champsim::range_print_deadlock(ctx().LQ, "cpu" + std::to_string(cpu) + "_LQ", lq_fmt, lq_pack);
-  champsim::range_print_deadlock(ctx().SQ, "cpu" + std::to_string(cpu) + "_SQ", sq_fmt, sq_pack);
+  for (std::size_t ctx = 0; ctx < contexts.size(); ++ctx) {
+    auto& c = contexts[ctx];
+    champsim::range_print_deadlock(c.LQ, label(ctx, "LQ"), lq_fmt, lq_pack);
+    champsim::range_print_deadlock(c.SQ, label(ctx, "SQ"), sq_fmt, sq_pack);
+  }
 }
 // LCOV_EXCL_STOP
 

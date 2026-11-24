@@ -38,6 +38,27 @@ std::chrono::seconds elapsed_time() { return std::chrono::duration_cast<std::chr
 
 namespace champsim
 {
+std::vector<std::vector<std::size_t>> context_trace_index(const std::vector<std::reference_wrapper<O3_CPU>>& cpus)
+{
+  // One trace per (core, context) pair, keyed [core][context] in the same
+  // row-major order the positional arguments were read (core-major,
+  // context-minor): trace 0 -> (core0, ctx0), trace 1 -> (core0, ctx1), ...
+  // The tracereader stamped each trace's instructions with asid {position,
+  // position}, so this table is the whole of the asid landing point.
+  std::vector<std::vector<std::size_t>> trace_index;
+  trace_index.reserve(std::size(cpus));
+  std::size_t next_trace = 0;
+  for (const O3_CPU& cpu : cpus) {
+    std::vector<std::size_t> core_row;
+    core_row.reserve(std::size(cpu.contexts));
+    for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
+      core_row.push_back(next_trace++);
+    }
+    trace_index.push_back(std::move(core_row));
+  }
+  return trace_index;
+}
+
 long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const std::vector<std::reference_wrapper<O3_CPU>>& cpus,
               std::vector<tracereader>& traces, const std::vector<std::vector<std::size_t>>& trace_index, champsim::chrono::clock& global_clock)
 {
@@ -53,7 +74,7 @@ long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const st
   // Read from trace: one trace per (core, context) pair. trace_index is keyed
   // [core][context] and names the positional (command-line) index of the trace
   // feeding that slot; the tracereader already stamped that trace's instructions
-  // with asid {position, position} (D-A: the global trace slot), so this slot's
+  // with asid {position, position} (the global trace slot), so this slot's
   // asid is {trace_index[cpu.cpu][c], trace_index[cpu.cpu][c]} by construction.
   // do_cycle assigns nothing -- the asid lives in the trace. num_contexts == 1
   // collapses this to the old single-context read.
@@ -162,24 +183,29 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
       abort();
     }
 
-    // Check for phase finish. A core is complete when every hardware context has
-    // either retired its share of the phase or exhausted its trace (EOF). An
-    // EOF'd context stops receiving input (do_cycle gates on !trace.eof()) and no
-    // longer participates in the retirement check, but its in-flight instructions
-    // still drain while its sibling keeps running. This merges the old two rules
-    // -- "retire length" and "any trace EOF ends everything" -- into one
-    // per-context predicate, so a short trace no longer cuts its sibling off
-    // mid-phase. contexts.size() == 1 collapses it to the old single-context
-    // union (retire length || trace EOF), byte-identical.
+    // Check for phase finish. A context is done when it has retired its share of
+    // the phase or reached its trace's EOF; a core is complete when every one of
+    // its contexts is done. Separately, once every context of a core is at EOF,
+    // every core's phase ends that tick, so a short trace ends the phase only
+    // when its core has no other input. With one context per core the two rules
+    // together are master's rule: any trace's EOF ends every core, and a core
+    // also completes at its length.
+    bool core_out_of_input = false;
     for (O3_CPU& cpu : cpus) {
       bool core_complete = true;
+      bool all_eof = true;
       for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
         cpu.record_roi_completion(c, length);
         const bool retired = cpu.sim_instr(c) >= length;
         const bool eof = traces.at(trace_index.at(cpu.cpu).at(c)).eof();
         core_complete = core_complete && (retired || eof);
+        all_eof = all_eof && eof;
       }
       next_phase_complete[cpu.cpu] = next_phase_complete[cpu.cpu] || core_complete;
+      core_out_of_input = core_out_of_input || all_eof;
+    }
+    if (core_out_of_input) {
+      std::fill(std::begin(next_phase_complete), std::end(next_phase_complete), true);
     }
 
     for (O3_CPU& cpu : cpus) {
@@ -189,8 +215,9 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
         }
 
         for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
-          fmt::print("{} finished CPU {} instructions: {} cycles: {} cumulative IPC: {:.4g} (Simulation time: {:%H hr %M min %S sec})\n", phase_name, cpu.cpu,
-                     cpu.sim_instr(c), cpu.sim_cycle(c), std::ceil(cpu.sim_instr(c)) / std::ceil(cpu.sim_cycle(c)), elapsed_time());
+          fmt::print("{} finished {} instructions: {} cycles: {} cumulative IPC: {:.4g} (Simulation time: {:%H hr %M min %S sec})\n", phase_name,
+                     champsim::context_slot{cpu.cpu, c, std::size(cpu.contexts)}.label(), cpu.sim_instr(c), cpu.sim_cycle(c),
+                     std::ceil(cpu.sim_instr(c)) / std::ceil(cpu.sim_cycle(c)), elapsed_time());
         }
       }
     }
@@ -200,27 +227,24 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
 
   for (O3_CPU& cpu : cpus) {
     for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
-      fmt::print("{} complete CPU {} instructions: {} cycles: {} cumulative IPC: {:.4g} (Simulation time: {:%H hr %M min %S sec})\n", phase_name, cpu.cpu,
-                 cpu.sim_instr(c), cpu.sim_cycle(c), std::ceil(cpu.sim_instr(c)) / std::ceil(cpu.sim_cycle(c)), elapsed_time());
+      fmt::print("{} complete {} instructions: {} cycles: {} cumulative IPC: {:.4g} (Simulation time: {:%H hr %M min %S sec})\n", phase_name,
+                 champsim::context_slot{cpu.cpu, c, std::size(cpu.contexts)}.label(), cpu.sim_instr(c), cpu.sim_cycle(c),
+                 std::ceil(cpu.sim_instr(c)) / std::ceil(cpu.sim_cycle(c)), elapsed_time());
     }
   }
 
   phase_stats stats;
   stats.name = phase.name;
 
-  for (const auto& core_row : trace_index) {
-    for (std::size_t trace_idx : core_row) {
-      stats.trace_names.push_back(trace_names.at(trace_idx));
-    }
-  }
-
-  // Per-context core statistics, flattened in [core][context] order. contexts
-  // with a single slot collapse this to one row per core, byte-identical to the
-  // previous ctx()-only transform.
+  // One row per (core, context): its naming slot, its trace, and that context's
+  // statistics, all pushed in the same order. One context collapses this to one
+  // row per core, byte-identical to the previous ctx()-only transform.
   for (const O3_CPU& cpu : cpus) {
-    for (const auto& c : cpu.contexts) {
-      stats.sim_cpu_stats.push_back(c.sim_stats);
-      stats.roi_cpu_stats.push_back(c.roi_stats);
+    for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
+      stats.slots.push_back(champsim::context_slot{cpu.cpu, c, std::size(cpu.contexts)});
+      stats.trace_names.push_back(trace_names.at(trace_index.at(cpu.cpu).at(c)));
+      stats.sim_cpu_stats.push_back(cpu.contexts[c].sim_stats);
+      stats.roi_cpu_stats.push_back(cpu.contexts[c].roi_stats);
     }
   }
 

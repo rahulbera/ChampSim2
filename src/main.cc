@@ -48,6 +48,7 @@
 namespace champsim
 {
 std::vector<phase_stats> main(environment& env, std::vector<phase_info>& phases, std::vector<tracereader>& traces, const simulation_knobs& knobs);
+std::vector<std::vector<std::size_t>> context_trace_index(const std::vector<std::reference_wrapper<O3_CPU>>& cpus);
 }
 
 #ifndef CHAMPSIM_TEST_BUILD
@@ -163,6 +164,16 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
                "ERROR: --json has been removed. The machine-readable statistics document is now TOML, with lower_snake_case keys and a different structure; "
                "pass --toml{} instead.\n",
                std::empty(json_file_name) ? std::string{} : fmt::format(" {}", json_file_name));
+    return 1;
+  }
+
+  // Fewer traces than cores is always wrong, whatever num_contexts turns out to
+  // be, and it is checkable before construction. This is what refuses a bare
+  // `--toml <trace>` (no `--` before the trace paths) with a trace-count error
+  // instead of letting output::plan() open the trace as a statistics path.
+  if (!list_knobs && std::size(trace_names) < NUM_CPUS) {
+    fmt::print(stderr, "ERROR: expected at least {} trace(s), got {}. Use -- before trace paths when omitting the --toml filename.\n", NUM_CPUS,
+               std::size(trace_names));
     return 1;
   }
 
@@ -282,23 +293,6 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   }
   configured_environment& gen_environment = *built_environment;
 
-  // The trace count must equal the machine's total hardware-context count: one
-  // trace per (core, context) pair, i.e. num_cpus x num_contexts. num_contexts is
-  // a runtime knob read during construction, so the exact count is only known
-  // here -- which is why the CLI option now enforces only "at least one".
-  if (!list_knobs) {
-    std::size_t expected_traces = 0;
-    for (const O3_CPU& cpu : gen_environment.cpu_view()) {
-      expected_traces += cpu.contexts.size();
-    }
-    if (std::size(trace_names) != expected_traces) {
-      fmt::print(stderr, "ERROR: expected {} trace(s), one per hardware context (num_cpus x num_contexts), got {}. Use -- before trace paths when omitting the "
-                         "--toml filename.\n",
-                 expected_traces, std::size(trace_names));
-      return 1;
-    }
-  }
-
   // Every key the machine understands has now been read, so a key nothing
   // consulted is one this binary has no use for: a typo, or a knob aimed at a
   // component or module that is not part of this machine. This is the whole
@@ -314,6 +308,23 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
         fmt::print(stderr, "ERROR: {}\n", complaint);
       }
       fmt::print(stderr, "Run --knobs with no other configuration to list every key this binary accepts.\n");
+      return 1;
+    }
+  }
+
+  // The exact trace count is the sum of every core's hardware contexts, which is
+  // only known after construction. This follows key validation deliberately: a
+  // misspelt num_contexts is reported as the unknown key it is, not as a trace
+  // count.
+  if (!list_knobs) {
+    std::size_t expected_traces = 0;
+    for (const O3_CPU& cpu : gen_environment.cpu_view()) {
+      expected_traces += cpu.contexts.size();
+    }
+    if (std::size(trace_names) != expected_traces) {
+      fmt::print(stderr, "ERROR: expected {} trace(s), one per hardware context (the sum of ooo_cpu.cpuN.num_contexts over {} core(s)), got {}.{}\n",
+                 expected_traces, std::size(gen_environment.cpu_view()), std::size(trace_names),
+                 std::size(trace_names) < expected_traces ? " Use -- before trace paths when omitting the --toml filename." : "");
       return 1;
     }
   }
@@ -349,6 +360,9 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
 
   init_event_listeners(requested_listeners);
   std::get<0>(listeners).instructions_between_printouts = heartbeat_frequency;
+  for (const O3_CPU& cpu : gen_environment.cpu_view()) {
+    std::get<0>(listeners).contexts_per_cpu.push_back(std::size(cpu.contexts));
+  }
 
   const bool warmup_given = (warmup_instr_option->count() > 0) || (deprec_warmup_instr_option->count() > 0);
   const bool simulation_given = (sim_instr_option->count() > 0) || (deprec_sim_instr_option->count() > 0);
@@ -368,32 +382,11 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   }
 
   try {
-    std::vector<champsim::tracereader> traces;
-    std::transform(std::begin(trace_names), std::end(trace_names), std::back_inserter(traces),
-                   [knob_cloudsuite, trace_version, repeat = simulation_given, i = uint8_t(0)](auto name) mutable {
-                     return get_tracereader(name, i++, knob_cloudsuite, repeat, trace_version);
-                   });
+    auto traces = get_tracereaders(trace_names, knob_cloudsuite, simulation_given, trace_version);
+    const auto trace_index = champsim::context_trace_index(gen_environment.cpu_view());
 
-    // One trace per (core, context) pair, keyed [core][context] in the same
-    // row-major order the positional arguments were read (core-major,
-    // context-minor): trace 0 -> (core0, ctx0), trace 1 -> (core0, ctx1), ...
-    // The tracereader stamped each trace's instructions with asid {position,
-    // position}, so this table is the whole of the asid landing point.
-    std::vector<std::vector<std::size_t>> trace_index;
-    trace_index.reserve(std::size(gen_environment.cpu_view()));
-    std::size_t next_trace = 0;
-    for (const O3_CPU& cpu : gen_environment.cpu_view()) {
-      std::vector<std::size_t> core_row;
-      core_row.reserve(std::size(cpu.contexts));
-      for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
-        core_row.push_back(next_trace++);
-      }
-      trace_index.push_back(std::move(core_row));
-    }
-
-    std::vector<champsim::phase_info> phases{
-        {champsim::phase_info{"Warmup", true, warmup_instructions, trace_index, trace_names},
-         champsim::phase_info{"Simulation", false, simulation_instructions, trace_index, trace_names}}};
+    std::vector<champsim::phase_info> phases{{champsim::phase_info{"Warmup", true, warmup_instructions, trace_index, trace_names},
+                                              champsim::phase_info{"Simulation", false, simulation_instructions, trace_index, trace_names}}};
 
     fmt::print(
         "\n*** ChampSim Multicore Out-of-Order Simulator ***\nWarmup Instructions: {}\nSimulation Instructions: {}\nNumber of CPUs: {}\nPage size: {}\n\n",

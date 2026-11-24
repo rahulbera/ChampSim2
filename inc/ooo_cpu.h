@@ -25,9 +25,7 @@
 #include <array>
 #include <bitset>
 #include <deque>
-#include <limits>
 #include <memory>
-#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <type_traits>
@@ -38,7 +36,6 @@
 #include "channel.h"
 #include "core_builder.h"
 #include "core_context.h"
-#include "core_stats.h"
 #include "instruction.h"
 #include "modules.h"
 #include "operable.h"
@@ -81,19 +78,34 @@ public:
   // hold raw pointers to it and must never dangle.
   std::unique_ptr<RegisterAllocator> shared_prf;
 
-  // Per-hardware-context pipeline state. Stage 1 builds exactly one. ctx()
-  // computes the reference on every call and never caches it, so a later
-  // vector growth cannot leave a stale reference behind.
+  // The per-context shares of the capacity knobs below. make_quota() divides
+  // each whole-core total by the context count and refuses a total that does not
+  // divide equally; the pipeline gates read quota.* while the *_SIZE constants
+  // below stay the whole-core totals.
+  const champsim::context_quota quota;
+
+  // Per-hardware-context pipeline state: the builder's num_contexts of them,
+  // built in place by make_contexts(), and nothing resizes the vector
+  // afterwards. core_context is move-only, so a reallocation would move each
+  // context: the references inside a context (SQ entries to LQ slots) survive
+  // that, but a reference to a context itself does not.
   std::vector<champsim::core_context> contexts;
 
-  // Front-end arbitration state (Stage 3.4). `fetch_round_robin` picks which
+  // The one decoded-instruction buffer, shared by every context. Its key is the
+  // (asid, ip) pair, so two contexts in different address spaces never share a
+  // decoded window; with one context every instruction carries its core's asid
+  // {cpu,cpu}, so a hit compares equal exactly when the original ip-only tag
+  // did. The per-context DIB was removed.
+  champsim::dib_type DIB;
+
+  // Front-end arbitration state. `fetch_round_robin` picks which
   // context a shared front-end width serves first this cycle (fetch/decode/DIB);
   // `dispatch_owner` names the context that owns the dispatch round. Both advance
-  // once per operate(); see the D4 per-site table in SMT-experiment/stage3-plan.md.
+  // once per operate(); see the stage rules summarised above O3_CPU::operate().
   std::size_t fetch_round_robin = 0;
   std::size_t dispatch_owner = 0;
 
-  // Back-end arbitration state (Stage 3.5). `backend_round_robin` picks which
+  // Back-end arbitration state. `backend_round_robin` picks which
   // context the shared back-end widths (schedule/retire/LSQ) serve first this
   // cycle; execute and complete issue by global age instead, so they read the
   // dispatch sequence rather than the rotation. `next_dispatch_sequence` is the
@@ -102,12 +114,21 @@ public:
   std::size_t backend_round_robin = 0;
   uint64_t next_dispatch_sequence = 0;
 
+  // The shared reservation station's occupancy: instructions scheduled and not
+  // yet executed, summed over every context, which the scheduler caps at
+  // SCHEDULER_SIZE. do_scheduling and do_execution are the only places the core
+  // sets `scheduled` or `executed`, and each adjusts this count by the change it
+  // makes; an entry leaves the ROB only at retirement, which adjusts it too, and
+  // the core never squashes. So the count stays exact without walking the ROBs
+  // every cycle. count_scheduled_not_executed() is that walk, kept for
+  // assertions. A test that sets either flag on a ROB entry directly calls
+  // recount_scheduler_occupancy() before the next stage runs.
+  long scheduler_occupancy = 0;
+  [[nodiscard]] long count_scheduled_not_executed() const;
+  void recount_scheduler_occupancy() { scheduler_occupancy = count_scheduled_not_executed(); }
+
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
-  // How the core's single ROB_SIZE budget is divided among contexts. rob_capacity()
-  // is the one entry point that turns this into a per-context quota (see
-  // champsim::rob_partition); a future dynamic-sharing policy plugs in there.
-  const champsim::rob_partition rob_partition_;
   champsim::bandwidth::maximum_type FETCH_WIDTH, DECODE_WIDTH, DISPATCH_WIDTH, SCHEDULER_SIZE, EXEC_WIDTH, DIB_INORDER_WIDTH;
   champsim::bandwidth::maximum_type LQ_WIDTH, SQ_WIDTH;
   champsim::bandwidth::maximum_type RETIRE_WIDTH;
@@ -120,7 +141,7 @@ public:
 
   champsim::bandwidth::maximum_type L1I_BANDWIDTH, L1D_BANDWIDTH;
 
-  void resume_fetch_after_mispredict();                                // single-context convenience (tests)
+  void resume_fetch_after_mispredict(); // single-context convenience (tests)
   void resume_fetch_after_mispredict(champsim::core_context& c);
 
   const long IN_QUEUE_SIZE;
@@ -149,16 +170,13 @@ public:
   long schedule_instruction();
   // The oldest instruction cannot rename, so the run can never proceed.
   [[noreturn]] void throw_register_file_too_small(const ooo_model_instr& instr, unsigned long needed) const;
-  // Multi-context form: total_need is sum(need_k) over every context, the
-  // combined next-rename requirement the file must cover on top of committed state.
-  [[noreturn]] void throw_register_file_too_small_smt(const ooo_model_instr& instr, unsigned long needed, unsigned long total_need) const;
   long execute_instruction();
   long operate_lsq();
   long complete_inflight_instruction();
   long handle_memory_return();
   long retire_rob();
 
-  // Stage 3.4: per-context bodies behind each budget-point wrapper. They take a
+  // Per-context bodies behind each budget-point wrapper. They take a
   // reference to the one shared `champsim::bandwidth` for the site, consume from
   // it, and return the progress they contributed, so a wrapper can iterate
   // contexts and sum. The single-context `if constexpr` path calls these directly.
@@ -167,11 +185,7 @@ public:
   long promote_to_decode_impl(champsim::core_context& c, champsim::bandwidth& fetch_bw);
   long decode_instruction_impl(champsim::core_context& c, champsim::bandwidth& decode_bw, champsim::bandwidth& inorder_bw);
   long dispatch_instruction_impl(champsim::core_context& c, champsim::bandwidth& dispatch_bw);
-  // Per-context ROB capacity under rob_partition_. Stage 5.2b: the core's total
-  // ROB budget is one ROB_SIZE, conserved across contexts (sum over contexts <=
-  // ROB_SIZE); `equal` grants each context a fixed ROB_SIZE / num_contexts quota.
-  std::size_t rob_capacity() const;
-  long schedule_instruction_impl(champsim::core_context& c, long& occupied, long capacity, unsigned long sibling_need);
+  long schedule_instruction_impl(champsim::core_context& c, long capacity);
   long execute_instruction_impl(champsim::core_context& c, champsim::bandwidth& exec_bw);
   long complete_inflight_instruction_impl(champsim::core_context& c, champsim::bandwidth& complete_bw);
   long operate_lsq_impl(champsim::core_context& c, champsim::bandwidth& store_bw, champsim::bandwidth& load_bw);
@@ -209,13 +223,12 @@ public:
   [[nodiscard]] auto sim_instr(std::size_t c) const { return contexts[c].num_retired - contexts[c].begin_phase_instr; }
   [[nodiscard]] auto sim_cycle(std::size_t c) const { return (current_time.time_since_epoch() / clock_period) - contexts[c].sim_stats.begin_cycles; }
 
-  // The hardware context this core's frontend and backend operate on.
-  //
-  // Stage 2 severs the inheritance: the core now owns a vector of contexts and
-  // a shared physical register file, and ctx() returns the (single) context.
-  // The reference is computed on every call and never cached in a member:
-  // `contexts` lives in a std::vector that reallocates, so a cached reference
-  // would dangle after any growth.
+  // Context 0: with one context, the context this core's frontend and backend
+  // operate on. With more, the pipeline stages iterate over `contexts`, and
+  // every caller of ctx(), including the branch predictor and BTB modules,
+  // still sees context 0. It is looked up on every call and never cached in a
+  // member, because a reallocation of `contexts` would leave a cached
+  // reference dangling.
   champsim::core_context& ctx() { return contexts.front(); }
   const champsim::core_context& ctx() const { return contexts.front(); }
 
@@ -229,12 +242,13 @@ public:
     virtual void impl_configure(const champsim::runtime_config& cfg, std::string_view prefix) = 0;
 
     virtual void impl_initialize_branch_predictor() = 0;
-    virtual void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::address_space_id asid) = 0;
+    virtual void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::context_index context,
+                                         champsim::address_space_id asid) = 0;
     virtual bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type,
-                                     champsim::address_space_id asid) = 0;
+                                     champsim::context_index context, champsim::address_space_id asid) = 0;
     virtual void impl_branch_predictor_final_stats() = 0;
     virtual void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type,
-                                             champsim::address_space_id asid) = 0;
+                                             champsim::context_index context, champsim::address_space_id asid) = 0;
     virtual void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) = 0;
     virtual void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) = 0;
 
@@ -263,12 +277,13 @@ public:
     void impl_configure(const champsim::runtime_config& cfg, std::string_view prefix) final;
 
     void impl_initialize_branch_predictor() final;
-    void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::address_space_id asid) final;
+    void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::context_index context,
+                                 champsim::address_space_id asid) final;
     [[nodiscard]] bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type,
-                                           champsim::address_space_id asid) final;
+                                           champsim::context_index context, champsim::address_space_id asid) final;
     void impl_branch_predictor_final_stats() final;
     void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type,
-                                     champsim::address_space_id asid) final;
+                                     champsim::context_index context, champsim::address_space_id asid) final;
     void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) final;
     void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) final;
 
@@ -286,7 +301,7 @@ public:
     void impl_update_btb(champsim::address ip, champsim::address predicted_target, bool taken, uint8_t branch_type, champsim::context_index context,
                          champsim::address_space_id asid) final;
     [[nodiscard]] std::pair<champsim::address, bool> impl_btb_prediction(champsim::address ip, uint8_t branch_type, champsim::context_index context,
-                                                                        champsim::address_space_id asid) final;
+                                                                         champsim::address_space_id asid) final;
 
     champsim::modules::smt_capability capability() const final;
   };
@@ -296,19 +311,20 @@ public:
 
   // Runtime module selection: the generated environment constructor replaces
   // the baked pimpl before any hook has fired. Safe exactly then -- module
-  // state (including function-local statics in the CBP6/BLBP wrappers) is
+  // state (including function-local statics in the CBP6 wrappers) is
   // created by hook calls, none of which have happened yet.
   void install_branch_module(std::unique_ptr<branch_module_concept> mod) { branch_module_pimpl = std::move(mod); }
   void install_btb_module(std::unique_ptr<btb_module_concept> mod) { btb_module_pimpl = std::move(mod); }
 
   // NOLINTBEGIN(readability-make-member-function-const): legacy modules use non-const hooks
   void impl_initialize_branch_predictor() const;
-  void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::address_space_id asid) const;
+  void impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type, champsim::context_index context,
+                               champsim::address_space_id asid) const;
   [[nodiscard]] bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type,
-                                         champsim::address_space_id asid) const;
+                                         champsim::context_index context, champsim::address_space_id asid) const;
   void impl_branch_predictor_final_stats() const;
   void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type,
-                                   champsim::address_space_id asid) const;
+                                   champsim::context_index context, champsim::address_space_id asid) const;
   void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) const;
   void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) const;
 
@@ -316,18 +332,36 @@ public:
   void impl_update_btb(champsim::address ip, champsim::address predicted_target, bool taken, uint8_t branch_type, champsim::context_index context,
                        champsim::address_space_id asid) const;
   [[nodiscard]] std::pair<champsim::address, bool> impl_btb_prediction(champsim::address ip, uint8_t branch_type, champsim::context_index context,
-                                                                      champsim::address_space_id asid) const;
+                                                                       champsim::address_space_id asid) const;
   // NOLINTEND(readability-make-member-function-const)
+
+  // Divides the whole-core capacity totals into per-context quotas, refusing a
+  // context count outside 1..max_contexts or a total that does not divide
+  // equally. Defined in src/ooo_cpu.cc; sizes is {ifetch, decode, dib.hit,
+  // dispatch, rob, lq, sq}.
+  static champsim::context_quota make_quota(uint32_t cpu, std::size_t num_contexts, std::array<std::size_t, 7> sizes);
+
+  // Builds the contexts in place. std::vector's fill and initializer_list
+  // constructors copy their elements, and core_context cannot be copied.
+  static std::vector<champsim::core_context> make_contexts(std::size_t num_contexts, RegisterAllocator* shared_prf, std::size_t lq_quota)
+  {
+    std::vector<champsim::core_context> result;
+    result.reserve(num_contexts);
+    for (std::size_t i = 0; i < num_contexts; ++i)
+      result.emplace_back(shared_prf, lq_quota);
+    return result;
+  }
 
   template <typename... Bs, typename... Ts>
   explicit O3_CPU(champsim::core_builder<champsim::core_builder_module_type_holder<Bs...>, champsim::core_builder_module_type_holder<Ts...>> b)
-      : champsim::operable(b.m_clock_period),
-        cpu(b.m_cpu),
-        shared_prf(std::make_unique<RegisterAllocator>(b.m_register_file_size)),
-        contexts(b.m_num_contexts, champsim::core_context{shared_prf.get(), b.m_lq_size, b.m_dib_set, b.m_dib_way, b.m_dib_window}),
+      : champsim::operable(b.m_clock_period), cpu(b.m_cpu), shared_prf(std::make_unique<RegisterAllocator>(b.m_register_file_size)),
+        quota(make_quota(
+            b.m_cpu, b.m_num_contexts,
+            {b.m_ifetch_buffer_size, b.m_decode_buffer_size, b.m_dib_hit_buffer_size, b.m_dispatch_buffer_size, b.m_rob_size, b.m_lq_size, b.m_sq_size})),
+        contexts(make_contexts(b.m_num_contexts, shared_prf.get(), quota.lq)),
+        DIB(b.m_dib_set, b.m_dib_way, {champsim::data::bits{champsim::lg2(b.m_dib_window)}}, {champsim::data::bits{champsim::lg2(b.m_dib_window)}}),
         IFETCH_BUFFER_SIZE(b.m_ifetch_buffer_size), DISPATCH_BUFFER_SIZE(b.m_dispatch_buffer_size), DECODE_BUFFER_SIZE(b.m_decode_buffer_size),
         REGISTER_FILE_SIZE(b.m_register_file_size), ROB_SIZE(b.m_rob_size), SQ_SIZE(b.m_sq_size), DIB_HIT_BUFFER_SIZE(b.m_dib_hit_buffer_size),
-        rob_partition_(b.m_rob_partition),
         FETCH_WIDTH(b.m_fetch_width), DECODE_WIDTH(b.m_decode_width), DISPATCH_WIDTH(b.m_dispatch_width), SCHEDULER_SIZE(b.m_schedule_width),
         EXEC_WIDTH(b.m_execute_width), DIB_INORDER_WIDTH(b.m_dib_inorder_width), LQ_WIDTH(b.m_lq_width), SQ_WIDTH(b.m_sq_width), RETIRE_WIDTH(b.m_retire_width),
         BRANCH_MISPREDICT_PENALTY(b.m_mispredict_penalty * b.m_clock_period), DISPATCH_LATENCY(b.m_dispatch_latency * b.m_clock_period),
@@ -371,13 +405,21 @@ void O3_CPU::branch_module_model<Bs...>::impl_initialize_branch_predictor()
 
 template <typename... Bs>
 void O3_CPU::branch_module_model<Bs...>::impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken,
-                                                                     uint8_t branch_type, champsim::address_space_id asid)
+                                                                     uint8_t branch_type, champsim::context_index context, champsim::address_space_id asid)
 {
   auto process_one = [&](auto& b) {
     using namespace champsim::modules;
-    if constexpr (branch_predictor::has_execute_resolve<decltype(b), uint64_t, champsim::address, champsim::address, bool, uint8_t,
+    /* Per-context modules: context index between branch type and asid */
+    if constexpr (branch_predictor::has_execute_resolve<decltype(b), uint64_t, champsim::address, champsim::address, bool, uint8_t, champsim::context_index,
                                                         champsim::address_space_id>) {
+      b.branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type, context, asid);
+    } else if constexpr (branch_predictor::has_execute_resolve<decltype(b), uint64_t, champsim::address, champsim::address, bool, uint8_t,
+                                                               champsim::address_space_id>) {
       b.branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type, asid);
+    }
+    /* Without asid, for modules written before the hook took one */
+    else if constexpr (branch_predictor::has_execute_resolve<decltype(b), uint64_t, champsim::address, champsim::address, bool, uint8_t>) {
+      b.branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type);
     }
   };
 
@@ -425,14 +467,28 @@ void O3_CPU::branch_module_model<Bs...>::impl_branch_predictor_final_stats()
 
 template <typename... Bs>
 void O3_CPU::branch_module_model<Bs...>::impl_last_branch_result(champsim::address ip, champsim::address target, bool taken, uint8_t branch_type,
-                                                                 champsim::address_space_id asid)
+                                                                 champsim::context_index context, champsim::address_space_id asid)
 {
   [[maybe_unused]] auto process_one = [&](auto& b) {
     using namespace champsim::modules;
-    if constexpr (branch_predictor::has_last_branch_result<decltype(b), uint64_t, uint64_t, bool, uint8_t, champsim::address_space_id>)
+    constexpr bool context_asid = branch_predictor::has_last_branch_result<decltype(b), champsim::address, champsim::address, bool, uint8_t,
+                                                                           champsim::context_index, champsim::address_space_id>;
+    constexpr bool raw_asid = branch_predictor::has_last_branch_result<decltype(b), uint64_t, uint64_t, bool, uint8_t, champsim::address_space_id>;
+    constexpr bool strong_asid =
+        branch_predictor::has_last_branch_result<decltype(b), champsim::address, champsim::address, bool, uint8_t, champsim::address_space_id>;
+    /* Per-context modules: context index between branch type and asid */
+    if constexpr (context_asid)
+      b.last_branch_result(ip, target, taken, branch_type, context, asid);
+    if constexpr (!context_asid && raw_asid)
       b.last_branch_result(ip.to<uint64_t>(), target.to<uint64_t>(), taken, branch_type, asid);
-    if constexpr (branch_predictor::has_last_branch_result<decltype(b), champsim::address, champsim::address, bool, uint8_t, champsim::address_space_id>)
+    if constexpr (!context_asid && strong_asid)
       b.last_branch_result(ip, target, taken, branch_type, asid);
+    /* Without asid, for modules written before the hook took one */
+    if constexpr (!context_asid && !raw_asid && !strong_asid && branch_predictor::has_last_branch_result<decltype(b), uint64_t, uint64_t, bool, uint8_t>)
+      b.last_branch_result(ip.to<uint64_t>(), target.to<uint64_t>(), taken, branch_type);
+    if constexpr (!context_asid && !raw_asid && !strong_asid
+                  && branch_predictor::has_last_branch_result<decltype(b), champsim::address, champsim::address, bool, uint8_t>)
+      b.last_branch_result(ip, target, taken, branch_type);
   };
 
   std::apply([&](auto&... b) { (..., process_one(b)); }, intern_);
@@ -440,11 +496,16 @@ void O3_CPU::branch_module_model<Bs...>::impl_last_branch_result(champsim::addre
 
 template <typename... Bs>
 bool O3_CPU::branch_module_model<Bs...>::impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type,
-                                                             champsim::address_space_id asid)
+                                                             champsim::context_index context, champsim::address_space_id asid)
 {
   using return_type = bool;
   [[maybe_unused]] auto process_one = [&](auto& b) {
     using namespace champsim::modules;
+    /* Per-context modules: context index between branch type and asid */
+    if constexpr (branch_predictor::has_predict_branch<decltype(b), champsim::address, champsim::address, bool, uint8_t, champsim::context_index,
+                                                       champsim::address_space_id>)
+      return return_type{b.predict_branch(ip, predicted_target, always_taken, branch_type, context, asid)};
+
     /* Strong addresses, full size */
     if constexpr (branch_predictor::has_predict_branch<decltype(b), champsim::address, champsim::address, bool, uint8_t, champsim::address_space_id>)
       return return_type{b.predict_branch(ip, predicted_target, always_taken, branch_type, asid)};
@@ -452,6 +513,14 @@ bool O3_CPU::branch_module_model<Bs...>::impl_predict_branch(champsim::address i
     /* Raw integer addresses, full size */
     if constexpr (branch_predictor::has_predict_branch<decltype(b), uint64_t, uint64_t, bool, uint8_t, champsim::address_space_id>)
       return return_type{b.predict_branch(ip.to<uint64_t>(), predicted_target.to<uint64_t>(), always_taken, branch_type, asid)};
+
+    /* Strong addresses, full size without asid, for modules written before the hook took one */
+    if constexpr (branch_predictor::has_predict_branch<decltype(b), champsim::address, champsim::address, bool, uint8_t>)
+      return return_type{b.predict_branch(ip, predicted_target, always_taken, branch_type)};
+
+    /* Raw integer addresses, full size without asid */
+    if constexpr (branch_predictor::has_predict_branch<decltype(b), uint64_t, uint64_t, bool, uint8_t>)
+      return return_type{b.predict_branch(ip.to<uint64_t>(), predicted_target.to<uint64_t>(), always_taken, branch_type)};
 
     /* Strong addresses, short size */
     if constexpr (branch_predictor::has_predict_branch<decltype(b), champsim::address>)
@@ -500,13 +569,22 @@ void O3_CPU::btb_module_model<Ts...>::impl_update_btb(champsim::address ip, cham
 {
   [[maybe_unused]] auto process_one = [&](auto& t) {
     using namespace champsim::modules;
+    constexpr bool context_asid =
+        btb::has_update_btb<decltype(t), champsim::address, champsim::address, bool, uint8_t, champsim::context_index, champsim::address_space_id>;
+    constexpr bool strong_asid = btb::has_update_btb<decltype(t), champsim::address, champsim::address, bool, uint8_t, champsim::address_space_id>;
+    constexpr bool raw_asid = btb::has_update_btb<decltype(t), uint64_t, uint64_t, bool, uint8_t, champsim::address_space_id>;
     /* Per-context modules: context index between branch type and asid */
-    if constexpr (btb::has_update_btb<decltype(t), champsim::address, champsim::address, bool, uint8_t, champsim::context_index, champsim::address_space_id>)
+    if constexpr (context_asid)
       t.update_btb(ip, predicted_target, taken, branch_type, context, asid);
-    if constexpr (btb::has_update_btb<decltype(t), champsim::address, champsim::address, bool, uint8_t, champsim::address_space_id>)
+    if constexpr (!context_asid && strong_asid)
       t.update_btb(ip, predicted_target, taken, branch_type, asid);
-    if constexpr (btb::has_update_btb<decltype(t), uint64_t, uint64_t, bool, uint8_t, champsim::address_space_id>)
+    if constexpr (!context_asid && raw_asid)
       t.update_btb(ip.to<uint64_t>(), predicted_target.to<uint64_t>(), taken, branch_type, asid);
+    /* Without asid, for modules written before the hook took one */
+    if constexpr (!context_asid && !raw_asid && !strong_asid && btb::has_update_btb<decltype(t), champsim::address, champsim::address, bool, uint8_t>)
+      t.update_btb(ip, predicted_target, taken, branch_type);
+    if constexpr (!context_asid && !raw_asid && !strong_asid && btb::has_update_btb<decltype(t), uint64_t, uint64_t, bool, uint8_t>)
+      t.update_btb(ip.to<uint64_t>(), predicted_target.to<uint64_t>(), taken, branch_type);
   };
 
   std::apply([&](auto&... t) { (..., process_one(t)); }, intern_);
@@ -524,13 +602,17 @@ std::pair<champsim::address, bool> O3_CPU::btb_module_model<Ts...>::impl_btb_pre
     if constexpr (btb::has_btb_prediction<decltype(t), champsim::address, champsim::context_index, champsim::address_space_id>)
       return return_type{t.btb_prediction(ip, context, asid)};
 
-    /* Strong addresses, asid only (every shipped BTB) */
+    /* Strong addresses, asid only (a BTB written before the hook took a context index) */
     if constexpr (btb::has_btb_prediction<decltype(t), champsim::address, champsim::address_space_id>)
       return return_type{t.btb_prediction(ip, asid)};
 
     /* Strong addresses, full size */
     if constexpr (btb::has_btb_prediction<decltype(t), champsim::address, uint8_t, champsim::address_space_id>)
       return return_type{t.btb_prediction(ip, branch_type, asid)};
+
+    /* Strong addresses, full size without asid, for modules written before the hook took one */
+    if constexpr (btb::has_btb_prediction<decltype(t), champsim::address, uint8_t>)
+      return return_type{t.btb_prediction(ip, branch_type)};
 
     /* Strong addresses, short size */
     if constexpr (btb::has_btb_prediction<decltype(t), champsim::address>)
@@ -543,6 +625,10 @@ std::pair<champsim::address, bool> O3_CPU::btb_module_model<Ts...>::impl_btb_pre
     /* Raw integer addresses, full size */
     if constexpr (btb::has_btb_prediction<decltype(t), uint64_t, uint8_t, champsim::address_space_id>)
       return return_type{t.btb_prediction(ip.to<uint64_t>(), branch_type, asid)};
+
+    /* Raw integer addresses, full size without asid */
+    if constexpr (btb::has_btb_prediction<decltype(t), uint64_t, uint8_t>)
+      return return_type{t.btb_prediction(ip.to<uint64_t>(), branch_type)};
 
     /* Raw integer addresses, short size */
     if constexpr (btb::has_btb_prediction<decltype(t), uint64_t>)
