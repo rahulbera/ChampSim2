@@ -1,42 +1,44 @@
 #!/usr/bin/env python3
-"""Stage 5.3 (C): SMT fairness metrics from statistics documents.
+"""SMT fairness metrics from ChampSim statistics documents.
 
-Reads one co-phase statistics document (two hardware contexts) and two
-standalone single-context documents (one per thread), and reports weighted
-speedup (WS), average normalized turnaround time (ANTT), and per-thread
-slowdown.
+Usage:
+    tools/smt/fairness.py --co CO.toml --standalone ALONE0.toml ALONE1.toml ...
 
-Two hard requirements (critique §7.4 / §7.6) are enforced, never optional:
+CO.toml is the --toml document of a co-run: one core whose hardware contexts
+each run one trace. ALONEc.toml is the document of a standalone run of context
+c's trace: the same binary, configuration, trace and -w/-i, one context on one
+core. Give one standalone per context, in context order.
 
-1. The standalone denominator is a *single-context* run of the SAME binary /
-   config / region -- never an idle sibling on a 2-context machine (critique
-   §7.4). Enforced by requiring every standalone document to carry
-   `num_contexts == 1` with exactly one `roi.core.cpu*` section, and by
-   requiring its effective `[config]`, warmup and simulation counts to match
-   the co-phase document exactly. (The `[meta].build_id` hash is NOT usable
-   here: it folds in `num_contexts`, which is 2 in co-phase and 1 in
-   standalone, so it necessarily differs and would reject every valid pair.)
+For thread c, with IPC = instructions / cycles over its region of interest:
 
-2. Co-phase and standalone must replay the SAME measured region (critique
-   §7.6's "region 不对齐 speedup 就是假数"). Because the phase ends only when
-   BOTH contexts retire `-i`, the faster context retires past `-i` while its
-   sibling catches up (the overshoot documented in `tools/smt-verify/`). The
-   co-phase `cycles` field is therefore full-phase cycles, not the fast
-   thread's own completion, and `instructions` carries the overshoot on top of
-   `-i`; neither is that thread's own ROI IPC. The script reads the per-thread
-   own-completion field `roi.core.cpu{i}.roi_cycles` instead (cycles from ROI
-   begin to *this* context retiring its `-i`-th instruction), and REFUSES to
-   compute when that field is absent. (The overshoot in `instructions` and in
-   `cycles` cancels to first order while a thread's IPC is steady, so a naive
-   `ipc` division often lands near the exact speedup -- but it is exact only
-   under that assumption, and breaks when the fast thread stalls or its trace
-   EOFs during the catch-up window, which is why the exact field is required
-   rather than the tainted `ipc`.)
+    speedup_c  = IPC_co_c / IPC_alone_c
+    WS   (weighted speedup)            = sum of speedup_c
+    ANTT (average normalized turnaround) = mean of 1 / speedup_c
+    HSU  (harmonic speedup)            = 1 / ANTT
 
-Metric definitions (stage5-plan.md §4.1): `speedup_i = IPC_i^co / IPC_i^standalone`,
-`slowdown_i = 1 / speedup_i`, `WS = Σ speedup_i`, `ANTT = mean(slowdown_i)`.
-With a fixed instruction count `M` per thread, `M` cancels and speedup reduces
-to a cycles ratio: `speedup_i = cycles_standalone_i / roi_cycles_co_i`.
+A co-run context's region of interest is its own `roi.core.cpuK.ctxC` table,
+which ends when that context has retired -i instructions; the context keeps
+running, competing with its siblings, until every context of its core has. A
+core with one context keeps the flat `roi.core.cpuK` table.
+
+The script refuses (exit 2, every reason on stderr) a document set that
+cannot give a meaningful number: a co-run with one context or more than one
+core, a standalone that is not one context on one core, a standalone count
+that is not the co-run's context count, a standalone whose trace is not the
+trace of its context, a different machine ([config] differs in anything but
+ooo_cpu.cpu0.num_contexts), different -w, -i or trace version, a run without
+-i, a region of interest with no cycles, or a co-run context whose region of
+interest is not its own -i (a binary that ends every context's region of
+interest with its core).
+
+Window caveat. Every context's region of interest begins when the warmup
+ends, and the warmup ends when the last context has retired -w. A faster
+context has by then retired more than -w, so its region of interest starts
+later in its trace than the standalone run's does (the co-run's plain-text
+report gives each context's warmup count on its "Warmup complete CPU K ctx C
+instructions: N" line; N - w is that offset). Shared cache, TLB and DRAM
+statistics are kept per core over the whole phase and are not split by
+context, so this script reads only the core statistics.
 """
 
 from __future__ import annotations
@@ -44,313 +46,184 @@ from __future__ import annotations
 import argparse
 import sys
 import tomllib
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
+
+NO_SIMULATION_LENGTH = 9223372036854775807  # [meta].simulation_instructions without -i
+VARYING_KEYS = ("ooo_cpu.cpu0.num_contexts",)
+
+
+class Refused(Exception):
+    """The documents cannot give a meaningful result; args[0] lists every reason."""
 
 
 def load(path: str) -> Dict[str, Any]:
-    with open(path, "rb") as fh:
-        return tomllib.load(fh)
-
-
-def _get(doc: Dict[str, Any], *path: str, default: Any = None) -> Any:
-    for key in path:
-        if not isinstance(doc, dict) or key not in doc:
-            return default
-        doc = doc[key]
-    return doc
-
-
-def trace_version(doc: Dict[str, Any]) -> Any:
-    return _get(doc, "meta", "trace_version")
-
-
-def warmup_instructions(doc: Dict[str, Any]) -> Any:
-    return _get(doc, "meta", "warmup_instructions")
-
-
-def simulation_instructions(doc: Dict[str, Any]) -> Any:
-    return _get(doc, "meta", "simulation_instructions")
-
-
-def num_contexts(doc: Dict[str, Any]) -> Any:
-    return _get(doc, "config", "ooo_cpu", "cpu0", "num_contexts")
-
-
-def randomization_seed(doc: Dict[str, Any]) -> Any:
-    return _get(doc, "config", "vmem", "randomization")
+    with open(path, "rb") as stream:
+        return tomllib.load(stream)
 
 
 def _flatten(table: Dict[str, Any], prefix: str = "") -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
+    flat: Dict[str, Any] = {}
     for key, value in table.items():
         dotted = f"{prefix}.{key}" if prefix else key
         if isinstance(value, dict):
-            out.update(_flatten(value, dotted))
+            flat.update(_flatten(value, dotted))
         else:
-            out[dotted] = value
-    return out
-
-
-def machine_config(doc: Dict[str, Any]) -> Dict[str, Any]:
-    """The effective [config] as flat dotted keys, minus the two that legitimately
-    vary between a co-phase and a standalone run.
-
-    `[meta].build_id` cannot serve here: it hashes the effective config, which
-    includes `ooo_cpu.cpu0.num_contexts` -- 2 in co-phase, 1 in standalone --
-    so it necessarily differs and would reject every valid pair. Comparing the
-    config directly, dropping only the controlled variable (`num_contexts`) and
-    the seed (`vmem.randomization`, compared separately as a warning), is the
-    honest "same machine" test the metric needs.
-    """
-    flat = _flatten(_get(doc, "config", default={}))
-    flat.pop("ooo_cpu.cpu0.num_contexts", None)
-    flat.pop("vmem.randomization", None)
+            flat[dotted] = value
     return flat
 
 
-def core_stats(doc: Dict[str, Any]) -> Dict[int, Dict[str, Any]]:
-    """Return {context_index: {instructions, cycles, roi_cycles}} for the ROI.
+def phase_of(doc: Dict[str, Any], phase: str | None) -> Tuple[str, Dict[str, Any]]:
+    phases = doc.get("phase", {})
+    if phase is None:
+        if len(phases) != 1:
+            raise Refused([f"the document has {len(phases)} phases ({', '.join(sorted(phases)) or 'none'}); name one with --phase"])
+        phase = next(iter(phases))
+    if phase not in phases:
+        raise Refused([f"the document has no phase '{phase}'"])
+    return phase, phases[phase]
 
-    `roi.core.cpu{i}` is flat-indexed over [core][context] (toml_printer.cc
-    §325-328), so for the single-core 2-context machine `cpu0`/`cpu1` are core 0's
-    two contexts, not two cores.
+
+def slots(doc: Dict[str, Any], phase: str | None) -> List[Dict[str, Any]]:
+    """One row per (core, context) in core-major order: its core, table path, trace and ROI core statistics.
+
+    A core with several contexts nests them (roi.core.cpuK.ctxC, trace.cpuK.ctxC);
+    a core with one context keeps the flat roi.core.cpuK and trace.cpuK.
     """
-    core = _get(doc, "phase", "simulation", "roi", "core", default={})
-    out: Dict[int, Dict[str, Any]] = {}
-    for key, table in core.items():
-        if not (isinstance(key, str) and key.startswith("cpu")):
-            continue
-        idx = int(key[3:])
-        out[idx] = {
-            "instructions": table.get("instructions"),
-            "cycles": table.get("cycles"),
-            "roi_cycles": table.get("roi_cycles"),
-        }
-    return out
+    name, table = phase_of(doc, phase)
+    cores = table.get("roi", {}).get("core", {})
+    traces = table.get("trace", {})
+    rows = []
+    for core in sorted(cores, key=lambda k: int(k[3:])):
+        contexts = sorted((k for k, v in cores[core].items() if k.startswith("ctx") and isinstance(v, dict)), key=lambda k: int(k[3:]))
+        if contexts:
+            trace = traces.get(core, {})
+            for ctx in contexts:
+                rows.append({"core": core, "path": f"phase.{name}.roi.core.{core}.{ctx}", "context": ctx,
+                             "trace": trace.get(ctx) if isinstance(trace, dict) else None, "stats": cores[core][ctx]})
+        else:
+            rows.append({"core": core, "path": f"phase.{name}.roi.core.{core}", "context": "ctx0", "trace": traces.get(core), "stats": cores[core]})
+    return rows
 
 
-def validate(co: Dict[str, Any], standalones: Sequence[Tuple[str, Dict[str, Any]]]) -> Tuple[List[str], List[str]]:
-    """Enforce the two hard requirements. Returns (errors, warnings)."""
+def machine(doc: Dict[str, Any]) -> Dict[str, Any]:
+    flat = _flatten(doc.get("config", {}))
+    for key in VARYING_KEYS:
+        flat.pop(key, None)
+    return flat
+
+
+def _positive(where: str, stats: Dict[str, Any], errors: List[str]) -> bool:
+    instructions, cycles = stats.get("instructions"), stats.get("cycles")
+    if isinstance(instructions, int) and isinstance(cycles, int) and instructions > 0 and cycles > 0:
+        return True
+    errors.append(f"{where}: instructions = {instructions!r}, cycles = {cycles!r}; both must be positive")
+    return False
+
+
+def check(co: Dict[str, Any], standalones: Sequence[Tuple[str, Dict[str, Any]]], phase: str | None = None) -> None:
+    """Raise Refused listing every reason the documents cannot be compared."""
     errors: List[str] = []
-    warnings: List[str] = []
+    meta = co.get("meta", {})
+    co_slots = slots(co, phase)
+    length = meta.get("simulation_instructions")
+    width = co.get("config", {}).get("ooo_cpu", {}).get("cpu0", {}).get("retire_width")
 
-    co_machine = machine_config(co)
-    co_warm = warmup_instructions(co)
-    co_sim = simulation_instructions(co)
-    co_tv = trace_version(co)
+    cores = {row["core"] for row in co_slots}
+    if meta.get("num_cpus") != 1 or len(cores) != 1:
+        errors.append(f"co-run: [meta].num_cpus = {meta.get('num_cpus')!r} and roi.core has {len(cores)} core table(s); "
+                      f"a co-run is one core whose contexts nest as roi.core.cpu0.ctxC")
+    elif len(co_slots) < 2:
+        errors.append("co-run: roi.core.cpu0 has one context; a co-run needs at least two")
+    if length is None or length == NO_SIMULATION_LENGTH:
+        errors.append("co-run: no -i; without it every context's region of interest ends at the phase end, not at its own -i")
+        length = None
+    if len(standalones) != len(co_slots):
+        errors.append(f"{len(standalones)} standalone document(s) for {len(co_slots)} co-run context(s); give one per context, in context order")
 
-    # Requirement 1: every standalone is a same-machine single-context run.
-    co_nc = num_contexts(co)
-    co_nctx = len(core_stats(co))
-    if co_nc != 2 or co_nctx != 2:
-        errors.append(
-            f"co-phase: expected num_contexts=2 with 2 roi.core.cpu* sections, got num_contexts={co_nc!r} sections={co_nctx}"
-        )
+    for row in co_slots:
+        if _positive(f"co-run {row['path']}", row["stats"], errors) and length is not None:
+            instructions = row["stats"]["instructions"]
+            if instructions < length or (isinstance(width, int) and instructions >= length + width):
+                errors.append(f"co-run {row['path']}: {instructions} instructions in its region of interest against -i {length}; "
+                              f"a context's own region ends within one retire width ({width}) past -i, so this binary ends "
+                              f"every context's region with its core")
 
-    for name, sa in standalones:
-        if machine_config(sa) != co_machine:
-            errors.append(
-                f"{name}: effective [config] differs from co-phase (different machine); "
-                f"only num_contexts and vmem.randomization may vary"
-            )
-        if trace_version(sa) != co_tv:
-            errors.append(f"{name}: trace_version {trace_version(sa)!r} != co-phase {co_tv!r}")
-        if warmup_instructions(sa) != co_warm or simulation_instructions(sa) != co_sim:
-            errors.append(
-                f"{name}: region mismatch (warmup {warmup_instructions(sa)!r}/{co_warm!r}, sim {simulation_instructions(sa)!r}/{co_sim!r})"
-            )
-        sa_nc = num_contexts(sa)
-        sa_nctx = len(core_stats(sa))
-        if sa_nc != 1 or sa_nctx != 1:
-            errors.append(
-                f"{name}: standalone must be num_contexts=1 with 1 roi.core.cpu* section "
-                f"(got num_contexts={sa_nc!r} sections={sa_nctx}); an idle sibling on a 2-context machine is not a valid reference"
-            )
+    for (name, alone), row in zip(standalones, co_slots):
+        alone_meta = alone.get("meta", {})
+        try:
+            alone_slots = slots(alone, phase)
+        except Refused as refused:
+            errors.extend(f"{name}: {reason}" for reason in refused.args[0])
+            continue
+        if alone_meta.get("num_cpus") != 1 or len(alone_slots) != 1:
+            errors.append(f"{name}: {len(alone_slots)} context(s) on {alone_meta.get('num_cpus')!r} core(s); a standalone runs one context on one core")
+            continue
+        alone_row = alone_slots[0]
+        if alone_row["trace"] != row["trace"]:
+            errors.append(f"{name}: runs {alone_row['trace']!r}, but {row['path']} runs {row['trace']!r}")
+        mine, theirs = machine(alone), machine(co)
+        differ = sorted(k for k in set(mine) | set(theirs) if mine.get(k) != theirs.get(k))
+        if differ:
+            errors.append(f"{name}: [config] differs from the co-run's in {', '.join(differ[:5])}{' ...' if len(differ) > 5 else ''}; "
+                          f"only {', '.join(VARYING_KEYS)} may differ")
+        for key in ("warmup_instructions", "simulation_instructions", "trace_version"):
+            if alone_meta.get(key) != meta.get(key):
+                errors.append(f"{name}: [meta].{key} = {alone_meta.get(key)!r}, the co-run's is {meta.get(key)!r}")
+        _positive(f"{name} {alone_row['path']}", alone_row["stats"], errors)
 
-    # Requirement 2: per-thread own-completion cycles, not the overshoot-tainted ipc.
-    for idx, stats in core_stats(co).items():
-        rc = stats["roi_cycles"]
-        if rc is None:
-            errors.append(
-                f"co-phase ctx{idx}: missing roi.core.cpu{idx}.roi_cycles (per-thread own ROI completion); "
-                f"cannot guarantee region alignment, refusing to compute from tainted ipc"
-            )
-        elif stats["cycles"] is not None and rc > stats["cycles"]:
-            errors.append(f"co-phase ctx{idx}: roi_cycles {rc} > full-phase cycles {stats['cycles']} (impossible)")
-
-    seeds = {randomization_seed(d) for d in [co, *(s for _, s in standalones)]}
-    if len(seeds) > 1:
-        warnings.append(f"vmem.randomization differs across documents: {sorted(map(str, seeds))}")
-
-    return errors, warnings
+    if errors:
+        raise Refused(errors)
 
 
-def compute(co: Dict[str, Any], standalones: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
-    """Compute WS / ANTT / per-thread slowdown. `standalones` maps positionally to ctx 0..N-1."""
-    m = simulation_instructions(co)
-    co_stats = core_stats(co)
-    rows: List[Dict[str, Any]] = []
-    for i, (name, sa) in enumerate(standalones):
-        cyc_sa = core_stats(sa)[0]["cycles"]
-        cyc_co = co_stats[i]["roi_cycles"]
-        rows.append(
-            {
-                "thread": name,
-                "ipc_standalone": m / cyc_sa,
-                "ipc_co": m / cyc_co,
-                "cycles_standalone": cyc_sa,
-                "cycles_co": cyc_co,
-                "speedup": cyc_sa / cyc_co,
-                "slowdown": cyc_co / cyc_sa,
-            }
-        )
+def compute(co: Dict[str, Any], standalones: Sequence[Tuple[str, Dict[str, Any]]], phase: str | None = None) -> Dict[str, Any]:
+    """check(), then each thread's speedup and the three aggregates."""
+    check(co, standalones, phase)
+    rows = []
+    for (name, alone), row in zip(standalones, slots(co, phase)):
+        alone_stats = slots(alone, phase)[0]["stats"]
+        ipc_co = row["stats"]["instructions"] / row["stats"]["cycles"]
+        ipc_alone = alone_stats["instructions"] / alone_stats["cycles"]
+        rows.append({"context": row["context"], "standalone": name, "trace": row["trace"], "ipc_co": ipc_co, "ipc_alone": ipc_alone,
+                     "speedup": ipc_co / ipc_alone})
     ws = sum(r["speedup"] for r in rows)
-    antt = sum(r["slowdown"] for r in rows) / len(rows)
-    return {"m": m, "rows": rows, "ws": ws, "antt": antt, "hsu": 1.0 / antt}
+    antt = sum(1 / r["speedup"] for r in rows) / len(rows)
+    return {"rows": rows, "ws": ws, "antt": antt, "hsu": 1 / antt}
 
 
 def render(result: Dict[str, Any]) -> str:
-    lines = [
-        f"{'thread':<10}{'IPC standalone':>16}{'IPC co':>10}{'stand cycles':>14}{'co cycles':>12}{'speedup':>10}{'slowdown':>10}"
-    ]
+    lines = [f"{'context':<8}{'IPC co-run':>12}{'IPC alone':>12}{'speedup':>10}  trace"]
     for r in result["rows"]:
-        lines.append(
-            f"{r['thread']:<10}{r['ipc_standalone']:>16.4f}{r['ipc_co']:>10.4f}{r['cycles_standalone']:>14}{r['cycles_co']:>12}"
-            f"{r['speedup']:>10.4f}{r['slowdown']:>10.4f}"
-        )
-    lines.append(f"weighted speedup (WS) = {result['ws']:.4f}")
-    lines.append(f"ANTT = {result['antt']:.4f}   harmonic speedup (HSU) = {result['hsu']:.4f}")
+        lines.append(f"{r['context']:<8}{r['ipc_co']:>12.4f}{r['ipc_alone']:>12.4f}{r['speedup']:>10.4f}  {r['trace']}")
+    lines.append(f"WS = {result['ws']:.4f}")
+    lines.append(f"ANTT = {result['antt']:.4f}")
+    lines.append(f"HSU = {result['hsu']:.4f}")
+    lines.append("Note: each context's region of interest begins at the common end of the warmup, later in its trace than -w for")
+    lines.append("a context that finished warmup early; see the co-run's 'Warmup complete' lines. Shared cache, TLB and DRAM")
+    lines.append("statistics are per core over the whole phase.")
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Self-test: synthetic statistics documents (the dict shape tomllib produces)
-# that exercise the computation and the two hard-requirement guards without a
-# simulation run. `python3 tools/smt/fairness.py --self-test` must print PASS.
-# ---------------------------------------------------------------------------
-def _doc(build: str, warm: int, sim: int, nctx: int, entries: Sequence[Dict[str, Any]], seed: Any = 1) -> Dict[str, Any]:
-    return {
-        "meta": {"build_id": build, "warmup_instructions": warm, "simulation_instructions": sim},
-        "config": {"ooo_cpu": {"cpu0": {"num_contexts": nctx}}, "vmem": {"randomization": seed}},
-        "phase": {
-            "simulation": {
-                "roi": {"core": {f"cpu{i}": entry for i, entry in enumerate(entries)}}
-            }
-        },
-    }
-
-
-def _approx(a: float, b: float, tol: float = 1e-6) -> bool:
-    return abs(a - b) <= tol
-
-
-def self_test() -> int:
-    build, warm, sim, seed = "0xAAAA", 1_000_000, 3_000_000, 1
-
-    # Standalone single-context runs (own-completion == full-phase cycles).
-    sa = _doc(build, warm, sim, 1, [{"instructions": 3_000_002, "cycles": 1_200_000, "roi_cycles": 1_200_000}], seed)
-    sb = _doc(build, warm, sim, 1, [{"instructions": 3_000_001, "cycles": 1_500_000, "roi_cycles": 1_500_000}], seed)
-
-    # Co-phase: ctx0 (A) finishes at 1.5M cycles, ctx1 (B, slowest) at 2.0M = full.
-    # ctx0 overshoots to 3.6M instructions while B catches up; its tainted ipc
-    # would be 3.6M/2.0M, which is NOT the per-thread IPC. roi_cycles is correct.
-    co = _doc(
-        build,
-        warm,
-        sim,
-        2,
-        [
-            {"instructions": 3_600_000, "cycles": 2_000_000, "roi_cycles": 1_500_000},
-            {"instructions": 3_000_004, "cycles": 2_000_000, "roi_cycles": 2_000_000},
-        ],
-        seed,
-    )
-
-    std = [("A", sa), ("B", sb)]
-    errors, _ = validate(co, std)
-    assert not errors, errors
-
-    res = compute(co, std)
-    # speedup_A = 1.2M / 1.5M = 0.8; speedup_B = 1.5M / 2.0M = 0.75.
-    assert _approx(res["rows"][0]["speedup"], 0.8), res
-    assert _approx(res["rows"][1]["speedup"], 0.75), res
-    assert _approx(res["ws"], 1.55), res
-    assert _approx(res["antt"], (1.25 + 1.0 / 0.75) / 2), res
-    assert _approx(res["hsu"], 1.0 / res["antt"]), res
-
-    # Guard 1a: a machine-config difference beyond num_contexts/seed is rejected.
-    sa_other = _doc(build, warm, sim, 1, [{"instructions": 3_000_002, "cycles": 1_200_000, "roi_cycles": 1_200_000}], seed)
-    sa_other["config"]["ooo_cpu"]["cpu0"]["rob_size"] = 256
-    errors, _ = validate(co, [("A", sa_other), ("B", sb)])
-    assert any("config" in e for e in errors), errors
-
-    # Guard 1b: a 2-context doc fed as a standalone reference is rejected.
-    errors, _ = validate(co, [("A", co), ("B", sb)])
-    assert any("single-context" in e or "num_contexts" in e for e in errors), errors
-
-    # Guard 2a: a co-phase doc missing roi_cycles is rejected (no fake speedup).
-    co_no_rc = _doc(build, warm, sim, 2, [{"instructions": 3_000_000, "cycles": 2_000_000}] * 2, seed)
-    errors, _ = validate(co_no_rc, std)
-    assert any("roi_cycles" in e for e in errors), errors
-
-    # Guard 2b: roi_cycles > full cycles is impossible and rejected.
-    co_bad = _doc(
-        build,
-        warm,
-        sim,
-        2,
-        [
-            {"instructions": 3_000_000, "cycles": 2_000_000, "roi_cycles": 2_100_000},
-            {"instructions": 3_000_000, "cycles": 2_000_000, "roi_cycles": 2_000_000},
-        ],
-        seed,
-    )
-    errors, _ = validate(co_bad, std)
-    assert any("roi_cycles" in e and ">" in e for e in errors), errors
-
-    # Parsing path: a minimal TOML string round-trips through load().
-    toml = (
-        '[meta]\nbuild_id = "0xAAAA"\ntrace_version = 1\nwarmup_instructions = 1000000\nsimulation_instructions = 3000000\n\n'
-        "[config.ooo_cpu.cpu0]\nnum_contexts = 2\n\n"
-        "[phase.simulation.roi.core.cpu0]\ninstructions = 3000000\ncycles = 2000000\nroi_cycles = 1500000\n"
-    )
-    import io
-
-    doc = tomllib.loads(toml)
-    assert trace_version(doc) == 1, doc
-    assert num_contexts(doc) == 2, doc
-    assert core_stats(doc)[0]["roi_cycles"] == 1_500_000, doc
-
-    print("PASS: fairness self-test (computation + two hard-requirement guards + TOML parse)")
-    return 0
-
-
 def main(argv: Sequence[str]) -> int:
-    parser = argparse.ArgumentParser(description="SMT fairness metrics (WS / ANTT / per-thread slowdown)")
-    parser.add_argument("--co", help="co-phase statistics document (2 contexts)")
-    parser.add_argument("--standalone", nargs="+", help="standalone single-context documents, ctx0..ctxN-1 in order")
-    parser.add_argument("--self-test", action="store_true", help="run the embedded synthetic self-test and exit")
+    parser = argparse.ArgumentParser(description="SMT fairness metrics (WS, ANTT, HSU) from ChampSim --toml documents")
+    parser.add_argument("--co", required=True, help="statistics document of the co-run (one core, several contexts)")
+    parser.add_argument("--standalone", required=True, nargs="+", help="statistics documents of the standalone runs, one per context, in context order")
+    parser.add_argument("--phase", help="phase table to read (default: the document's only phase)")
     args = parser.parse_args(argv)
 
-    if args.self_test:
-        return self_test()
-
-    if not args.co or not args.standalone:
-        parser.error("--co and --standalone are required (or pass --self-test)")
-
-    co = load(args.co)
-    standalones = [(f"ctx{i}", load(p)) for i, p in enumerate(args.standalone)]
-
-    errors, warnings = validate(co, standalones)
-    for w in warnings:
-        print(f"WARNING: {w}", file=sys.stderr)
-    if errors:
-        for e in errors:
-            print(f"ERROR: {e}", file=sys.stderr)
-        print("refusing to compute: fix the inputs above", file=sys.stderr)
+    try:
+        co = load(args.co)
+        standalones = [(path, load(path)) for path in args.standalone]
+        result = compute(co, standalones, args.phase)
+    except Refused as refused:
+        for reason in refused.args[0]:
+            print(f"ERROR: {reason}", file=sys.stderr)
+        print("fairness.py: refusing to compute; fix the inputs above", file=sys.stderr)
+        return 2
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
         return 2
 
-    print(render(compute(co, standalones)))
+    print(render(result))
     return 0
 
 
