@@ -116,6 +116,26 @@ long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const st
   return progress;
 }
 
+// Advances one context's run of ticks without a retirement and says whether the
+// context is starved: it has retired nothing for `period` ticks while its core
+// retired, so another of the core's contexts did. The core-wide livelock check
+// sums the contexts, so a running sibling hides a context that will never
+// retire again, and with -i the traces repeat, so no EOF ends such a run. A
+// done context is never starved: one whose trace is at EOF stops retiring once
+// it has drained, and one that has retired its own share of the phase has ended
+// its region of interest and keeps running only so that its siblings are
+// measured under contention. With one context the core's retirement is that
+// context's, so it is never starved.
+bool context_starved(context_stall& stall, long long retired, long long core_retired, bool done, uint64_t period)
+{
+  if (retired != stall.retired || done) {
+    stall = context_stall{retired, core_retired, 0};
+    return false;
+  }
+  ++stall.ticks;
+  return stall.ticks >= period && core_retired > stall.core_retired;
+}
+
 phase_stats do_phase(const phase_info& phase, environment& env, std::vector<tracereader>& traces, champsim::chrono::clock& global_clock,
                      const simulation_knobs& knobs)
 {
@@ -153,6 +173,15 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
       total += cpu.sim_instr(c);
     return total;
   };
+
+  // Every context's current run without a retirement. Only cores with several
+  // contexts are checked; with one context the core-wide check is the same.
+  std::vector<std::vector<context_stall>> context_stalls(std::size(cpus));
+  bool several_contexts = false;
+  for (const O3_CPU& cpu : cpus) {
+    context_stalls[cpu.cpu].resize(std::size(cpu.contexts));
+    several_contexts = several_contexts || std::size(cpu.contexts) > 1;
+  }
 
   // Perform phase
   int stalled_cycle{0};
@@ -196,6 +225,27 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
         livelock_instr[cpu.cpu] = core_total_instr(cpu);
       }
       livelock_timer = 0;
+    }
+
+    // Per-context starvation, every tick, on the cores with several contexts.
+    if (several_contexts) {
+      for (O3_CPU& cpu : cpus) {
+        if (std::size(cpu.contexts) == 1)
+          continue;
+        const auto core_retired = core_total_instr(cpu);
+        for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
+          auto& stall = context_stalls[cpu.cpu][c];
+          const auto trace = trace_index.at(cpu.cpu).at(c);
+          // Done as in the phase-finish rule below, in warmup and simulation alike.
+          const bool done = traces.at(trace).eof() || cpu.sim_instr(c) >= length;
+          if (context_starved(stall, cpu.sim_instr(c), core_retired, done, livelock_period)) {
+            livelock_trigger = true;
+            fmt::print("{} {} panic: retired no instruction in sim.livelock_period = {} cycles, while its core retired {} (trace {})\n", phase_name,
+                       champsim::context_slot{cpu.cpu, c, std::size(cpu.contexts)}.label(), livelock_period, core_retired - stall.core_retired,
+                       trace_names.at(trace));
+          }
+        }
+      }
     }
 
     if (stalled_cycle >= knobs.deadlock_cycle || livelock_trigger) {
