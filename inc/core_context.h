@@ -165,11 +165,10 @@ struct core_context {
   champsim::chrono::clock::time_point finish_phase_time{};
   long long finish_phase_instr = 0;
 
-  // Stage 5.3: whether this context has already latched its own ROI completion
-  // (the cycle it first retired `length` phase instructions). Reset in
-  // begin_phase; set once by O3_CPU::record_roi_completion so the first crossing
-  // wins and later cycles cannot overwrite sim_stats.roi_cycles.
-  bool roi_complete_recorded = false;
+  // Set when O3_CPU::record_context_roi has copied sim_stats into roi_stats at
+  // this context's own end of the region of interest; end_phase then leaves
+  // roi_stats alone. Cleared by begin_phase. Never set with one context.
+  bool roi_recorded = false;
 
   // Minimal context bound to a shared physical register file. Tests use this to
   // exercise the RAT methods directly; the load/store queues stay empty.

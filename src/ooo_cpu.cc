@@ -129,7 +129,7 @@ void O3_CPU::begin_phase()
   for (auto& c : contexts) {
     c.begin_phase_instr = c.num_retired;
     c.begin_phase_time = current_time;
-    c.roi_complete_recorded = false;
+    c.roi_recorded = false;
 
     // Record where the next phase begins
     stats_type stats;
@@ -151,16 +151,22 @@ void O3_CPU::end_phase(unsigned finished_cpu)
       c.finish_phase_instr = c.num_retired;
       c.finish_phase_time = current_time;
 
-      c.roi_stats = c.sim_stats;
+      // A context that ended its own region of interest earlier keeps it.
+      if (!c.roi_recorded) {
+        c.roi_stats = c.sim_stats;
+      }
     }
   }
 }
 
-void O3_CPU::record_roi_completion(std::size_t c, long long length)
+void O3_CPU::record_context_roi(std::size_t c, long long length)
 {
-  if (!contexts[c].roi_complete_recorded && sim_instr(c) >= length) {
-    contexts[c].roi_complete_recorded = true;
-    contexts[c].sim_stats.roi_cycles = sim_cycle(c);
+  auto& context = contexts[c];
+  if (std::size(contexts) > 1 && !context.roi_recorded && sim_instr(c) >= length) {
+    context.roi_recorded = true;
+    context.roi_stats = context.sim_stats;
+    context.roi_stats.end_instrs = context.num_retired;
+    context.roi_stats.end_cycles = current_time.time_since_epoch() / clock_period;
   }
 }
 

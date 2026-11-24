@@ -154,12 +154,14 @@ public:
   void begin_phase() final;
   void end_phase(unsigned cpu) final;
 
-  // Stage 5.3: latch, per context, the cycle at which it first retires `length`
-  // phase instructions (its own ROI completion) into sim_stats.roi_cycles.
-  // Idempotent: the first crossing wins, so it is safe to call every cycle from
-  // do_phase's completion check. Single-context it is the phase-completion
-  // cycle, equal to sim_cycle(), so N=1 output is byte-identical.
-  void record_roi_completion(std::size_t c, long long length);
+  // With several contexts on this core, end context c's region of interest the
+  // first time it has retired `length` instructions in this phase: copy its
+  // sim_stats into roi_stats, ending at this cycle. The context keeps running
+  // until its core completes, so its sibling still competes with it, and its
+  // sim_stats keep counting. do_phase calls this for every context on every
+  // tick; it acts once per phase. With one context it does nothing, and
+  // end_phase records roi_stats at the core's completion as before.
+  void record_context_roi(std::size_t c, long long length);
 
   void initialize_instruction();
   long check_dib();
