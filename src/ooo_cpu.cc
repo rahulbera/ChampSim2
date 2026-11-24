@@ -553,7 +553,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
 
   // decode instructions have not decoded, merge instructions with dib_hit_buffer then send to dispatch_buffer
   auto do_decode = [&, this](auto& db_entry) {
-    this->do_dib_update(c, db_entry);
+    this->do_dib_update(db_entry);
 
     // Report each architectural destination register while the numbers are
     // still architectural: do_scheduling() overwrites this vector with
@@ -601,9 +601,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
   return progress;
 }
 
-void O3_CPU::do_dib_update(const ooo_model_instr& instr) { do_dib_update(ctx(), instr); }
-
-void O3_CPU::do_dib_update(champsim::core_context& /*c*/, const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.asid}); }
+void O3_CPU::do_dib_update(const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.asid}); }
 
 long O3_CPU::dispatch_instruction()
 {

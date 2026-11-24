@@ -299,7 +299,7 @@ TEST_CASE("The one 1x1 DIB is shared: a fill in one context hits in the other wi
   // Context 0 fills the single entry with asid {1,1}.
   auto c0_fill = champsim::test::instruction_with_ip(IP);
   c0_fill.asid = champsim::address_space_id{1, 1};
-  dual.do_dib_update(dual.contexts[0], c0_fill);
+  dual.do_dib_update(c0_fill);
 
   // Context 1 with the same (ip, asid) hits the entry context 0 filled: the DIB
   // is shared across contexts.
@@ -322,7 +322,7 @@ TEST_CASE("The one 1x1 DIB is shared: a fill in one context hits in the other wi
   // context 0 filled, so context 0's former window now misses.
   auto c1_fill = champsim::test::instruction_with_ip(champsim::address{0x2000});
   c1_fill.asid = champsim::address_space_id{1, 1};
-  dual.do_dib_update(dual.contexts[1], c1_fill);
+  dual.do_dib_update(c1_fill);
 
   auto c0_evicted = champsim::test::instruction_with_ip(IP);
   c0_evicted.asid = champsim::address_space_id{1, 1};

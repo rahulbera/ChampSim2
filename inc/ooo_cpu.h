@@ -204,8 +204,7 @@ public:
   void do_check_dib(ooo_model_instr& instr); // single-context convenience (tests)
   void do_check_dib(champsim::core_context& c, ooo_model_instr& instr);
   bool do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end);
-  void do_dib_update(const ooo_model_instr& instr); // single-context convenience (tests)
-  void do_dib_update(champsim::core_context& c, const ooo_model_instr& instr);
+  void do_dib_update(const ooo_model_instr& instr);
   void do_scheduling(ooo_model_instr& instr); // single-context convenience (tests)
   void do_scheduling(champsim::core_context& c, ooo_model_instr& instr);
   void do_execution(ooo_model_instr& instr); // single-context convenience (tests)
