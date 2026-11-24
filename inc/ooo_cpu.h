@@ -172,6 +172,12 @@ public:
   long schedule_instruction();
   // The oldest instruction cannot rename, so the run can never proceed.
   [[noreturn]] void throw_register_file_too_small(const ooo_model_instr& instr, unsigned long needed) const;
+  // With several contexts the scheduler cannot tell a context waiting for a
+  // sibling's retirement to free a register from one that can never rename
+  // again, so it throws only with one context. These two tell them apart from
+  // the core's state; do_phase asks before it gives up on a run.
+  [[nodiscard]] bool can_never_rename(std::size_t c) const;
+  [[noreturn]] void throw_register_file_too_small(std::size_t c, std::string_view trace) const;
   long execute_instruction();
   long operate_lsq();
   long complete_inflight_instruction();

@@ -59,6 +59,31 @@ std::vector<std::vector<std::size_t>> context_trace_index(const std::vector<std:
   return trace_index;
 }
 
+// do_phase calls this just before it gives up on a run, which a run that can
+// still finish never reaches. With several contexts on a core the scheduler
+// cannot tell a context waiting for a sibling to free a register from one that
+// can never rename again (O3_CPU::can_never_rename), so it throws its
+// register_file_size error only with one context. A context that can never
+// rename again and has neither retired the phase's length nor reached its
+// trace's EOF can never finish the phase: this throws the named error for the
+// first such context, in core then context order, and otherwise returns. Cores
+// with one context are skipped, so their abort is unchanged.
+void throw_if_register_file_too_small(const std::vector<std::reference_wrapper<O3_CPU>>& cpus, const phase_info& phase, const std::vector<tracereader>& traces)
+{
+  for (const O3_CPU& cpu : cpus) {
+    if (std::size(cpu.contexts) < 2) {
+      continue;
+    }
+    for (std::size_t c = 0; c < std::size(cpu.contexts); ++c) {
+      const auto trace = phase.trace_index.at(cpu.cpu).at(c);
+      const bool finished = cpu.sim_instr(c) >= phase.length || traces.at(trace).eof();
+      if (!finished && cpu.can_never_rename(c)) {
+        cpu.throw_register_file_too_small(c, phase.trace_names.at(trace));
+      }
+    }
+  }
+}
+
 long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const std::vector<std::reference_wrapper<O3_CPU>>& cpus,
               std::vector<tracereader>& traces, const std::vector<std::vector<std::size_t>>& trace_index, champsim::chrono::clock& global_clock)
 {
@@ -174,6 +199,7 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
     }
 
     if (stalled_cycle >= knobs.deadlock_cycle || livelock_trigger) {
+      throw_if_register_file_too_small(cpus, phase, traces);
       print_deadlock_diagnostics(operables);
       // abort() flushes nothing. With stdout a pipe or a file, as in a batch
       // job, the buffered tail of these diagnostics -- the memory backend's,
