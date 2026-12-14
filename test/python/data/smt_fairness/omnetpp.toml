@@ -1,0 +1,70 @@
+# ChampSim statistics. Ratios are rounded to two decimals; the exact
+# operands of every ratio are emitted alongside it. An undefined ratio
+# is `nan` rather than a missing key.
+
+[meta]
+schema_version = 1
+num_cpus = 1
+sim_stats = false
+build_id = "0x736b7b22cff37352"
+warmup_instructions = 1000000
+simulation_instructions = 3000000
+trace_version = 2
+
+[config.ooo_cpu]
+
+[config.ooo_cpu.cpu0]
+branch_predictor = "hashed_perceptron"
+btb = "basic_btb"
+decode_buffer_size = 32
+decode_latency = 1
+decode_width = 6
+dispatch_buffer_size = 32
+dispatch_latency = 1
+dispatch_width = 6
+execute_latency = 0
+execute_width = 4
+fetch_width = 6
+frequency = 4000.0
+ifetch_buffer_size = 64
+lq_size = 128
+lq_width = 2
+mispredict_penalty = 1
+num_contexts = 1
+register_file_size = 128
+retire_width = 5
+rob_size = 352
+schedule_latency = 0
+scheduler_size = 128
+sq_size = 72
+sq_width = 2
+
+[config.ooo_cpu.cpu0.basic_btb]
+sets = 1024
+ways = 8
+
+[config.ooo_cpu.cpu0.dib]
+hit_buffer_size = 32
+hit_latency = 1
+inorder_width = 5
+sets = 32
+ways = 8
+window_size = 16
+
+[config.vmem]
+minor_fault_penalty = 200
+num_levels = 5
+pte_page_size = 4096
+randomization = 1
+
+[phase.simulation]
+name = "Simulation"
+
+[phase.simulation.trace]
+cpu0 = "710.omnetpp_r.sp0.champsim2.zst"
+
+[phase.simulation.roi.core.cpu0]
+name = "CPU 0"
+instructions = 3000003
+cycles = 3208916
+ipc = 0.93

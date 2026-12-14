@@ -165,6 +165,11 @@ struct core_context {
   champsim::chrono::clock::time_point finish_phase_time{};
   long long finish_phase_instr = 0;
 
+  // Set when O3_CPU::record_context_roi has copied sim_stats into roi_stats at
+  // this context's own end of the region of interest; end_phase then leaves
+  // roi_stats alone. Cleared by begin_phase. Never set with one context.
+  bool roi_recorded = false;
+
   // Minimal context bound to a shared physical register file. Tests use this to
   // exercise the RAT methods directly; the load/store queues stay empty.
   explicit core_context(RegisterAllocator* shared_prf) : reg_allocator(shared_prf)

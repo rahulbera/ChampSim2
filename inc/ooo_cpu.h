@@ -154,6 +154,15 @@ public:
   void begin_phase() final;
   void end_phase(unsigned cpu) final;
 
+  // With several contexts on this core, end context c's region of interest the
+  // first time it has retired `length` instructions in this phase: copy its
+  // sim_stats into roi_stats, ending at this cycle. The context keeps running
+  // until its core completes, so its sibling still competes with it, and its
+  // sim_stats keep counting. do_phase calls this for every context on every
+  // tick; it acts once per phase. With one context it does nothing, and
+  // end_phase records roi_stats at the core's completion as before.
+  void record_context_roi(std::size_t c, long long length);
+
   void initialize_instruction();
   long check_dib();
   long fetch_instruction();
@@ -163,6 +172,12 @@ public:
   long schedule_instruction();
   // The oldest instruction cannot rename, so the run can never proceed.
   [[noreturn]] void throw_register_file_too_small(const ooo_model_instr& instr, unsigned long needed) const;
+  // With several contexts the scheduler cannot tell a context waiting for a
+  // sibling's retirement to free a register from one that can never rename
+  // again, so it throws only with one context. These two tell them apart from
+  // the core's state; do_phase asks before it gives up on a run.
+  [[nodiscard]] bool can_never_rename(std::size_t c) const;
+  [[noreturn]] void throw_register_file_too_small(std::size_t c, std::string_view trace) const;
   long execute_instruction();
   long operate_lsq();
   long complete_inflight_instruction();
@@ -189,8 +204,7 @@ public:
   void do_check_dib(ooo_model_instr& instr); // single-context convenience (tests)
   void do_check_dib(champsim::core_context& c, ooo_model_instr& instr);
   bool do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end);
-  void do_dib_update(const ooo_model_instr& instr); // single-context convenience (tests)
-  void do_dib_update(champsim::core_context& c, const ooo_model_instr& instr);
+  void do_dib_update(const ooo_model_instr& instr);
   void do_scheduling(ooo_model_instr& instr); // single-context convenience (tests)
   void do_scheduling(champsim::core_context& c, ooo_model_instr& instr);
   void do_execution(ooo_model_instr& instr); // single-context convenience (tests)

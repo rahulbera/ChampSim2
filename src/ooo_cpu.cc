@@ -23,7 +23,9 @@
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <vector>
 #include <fmt/chrono.h>
 #include <fmt/core.h>
 #include <fmt/ranges.h>
@@ -129,6 +131,7 @@ void O3_CPU::begin_phase()
   for (auto& c : contexts) {
     c.begin_phase_instr = c.num_retired;
     c.begin_phase_time = current_time;
+    c.roi_recorded = false;
 
     // Record where the next phase begins
     stats_type stats;
@@ -150,8 +153,22 @@ void O3_CPU::end_phase(unsigned finished_cpu)
       c.finish_phase_instr = c.num_retired;
       c.finish_phase_time = current_time;
 
-      c.roi_stats = c.sim_stats;
+      // A context that ended its own region of interest earlier keeps it.
+      if (!c.roi_recorded) {
+        c.roi_stats = c.sim_stats;
+      }
     }
+  }
+}
+
+void O3_CPU::record_context_roi(std::size_t c, long long length)
+{
+  auto& context = contexts[c];
+  if (std::size(contexts) > 1 && !context.roi_recorded && sim_instr(c) >= length) {
+    context.roi_recorded = true;
+    context.roi_stats = context.sim_stats;
+    context.roi_stats.end_instrs = context.num_retired;
+    context.roi_stats.end_cycles = current_time.time_since_epoch() / clock_period;
   }
 }
 
@@ -536,7 +553,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
 
   // decode instructions have not decoded, merge instructions with dib_hit_buffer then send to dispatch_buffer
   auto do_decode = [&, this](auto& db_entry) {
-    this->do_dib_update(c, db_entry);
+    this->do_dib_update(db_entry);
 
     // Report each architectural destination register while the numbers are
     // still architectural: do_scheduling() overwrites this vector with
@@ -584,9 +601,7 @@ long O3_CPU::decode_instruction_impl(champsim::core_context& c, champsim::bandwi
   return progress;
 }
 
-void O3_CPU::do_dib_update(const ooo_model_instr& instr) { do_dib_update(ctx(), instr); }
-
-void O3_CPU::do_dib_update(champsim::core_context& /*c*/, const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.asid}); }
+void O3_CPU::do_dib_update(const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.asid}); }
 
 long O3_CPU::dispatch_instruction()
 {
@@ -643,6 +658,72 @@ void O3_CPU::throw_register_file_too_small(const ooo_model_instr& instr, unsigne
       "write of the same architectural register retires, and no older instruction is in flight, so the core cannot proceed. The register file must "
       "hold every architectural register the trace uses, plus the registers one instruction renames.",
       cpu, REGISTER_FILE_SIZE, instr.instr_id, needed, needed == 1 ? "" : "s", free, REGISTER_FILE_SIZE - free)};
+}
+
+namespace
+{
+// The registers renaming instr takes from the free list in context c: one per
+// destination, and one per source c has not mapped yet. Renaming maps an
+// unmapped source on its first read, so a repeat of it allocates nothing:
+// each unmapped source register counts once.
+unsigned long rename_need(const champsim::core_context& c, const ooo_model_instr& instr)
+{
+  const auto& sources = instr.source_registers;
+  unsigned long sources_to_allocate = 0;
+  for (auto src_it = std::begin(sources); src_it != std::end(sources); ++src_it) {
+    if (!c.isAllocated(*src_it) && std::find(std::begin(sources), src_it, *src_it) == src_it) {
+      ++sources_to_allocate;
+    }
+  }
+  return sources_to_allocate + std::size(instr.destination_registers);
+}
+
+// The physical registers holding context c's committed architectural values,
+// one per architectural register its backend RAT maps. A register leaves this
+// set only when a newer write of the same architectural register retires and
+// takes its place, so the count never falls.
+std::size_t committed_registers(const champsim::core_context& c)
+{
+  return static_cast<std::size_t>(std::count_if(std::begin(c.backend_RAT), std::end(c.backend_RAT), [](auto reg) { return reg != -1; }));
+}
+} // namespace
+
+bool O3_CPU::can_never_rename(std::size_t c) const
+{
+  // Renaming is in program order, so while context c's oldest instruction is
+  // unrenamed, c has nothing in flight and its need cannot change. Every
+  // committed register is busy, so at most REGISTER_FILE_SIZE minus their
+  // count is free at any later time, and with no instruction in flight anywhere
+  // exactly that many are free. A need above it can never be met.
+  const auto& context = contexts.at(c);
+  if (std::empty(context.ROB) || context.ROB.front().scheduled) {
+    return false;
+  }
+  std::size_t committed = 0;
+  for (const auto& x : contexts) {
+    committed += committed_registers(x);
+  }
+  return rename_need(context, context.ROB.front()) > REGISTER_FILE_SIZE - committed;
+}
+
+void O3_CPU::throw_register_file_too_small(std::size_t c, std::string_view trace) const
+{
+  const auto& context = contexts.at(c);
+  const auto needed = rename_need(context, context.ROB.front());
+  const auto free = shared_prf->count_free_registers();
+  std::size_t committed = 0;
+  std::vector<std::string> held;
+  for (const auto& x : contexts) {
+    committed += committed_registers(x);
+    held.push_back(fmt::format("ctx {}: {}", x.ctx_index.value, committed_registers(x)));
+  }
+  throw std::runtime_error{fmt::format(
+      "runtime config: ooo_cpu.cpu{}.register_file_size = {} is too small for these traces: {} (trace {}) can never rename its oldest instruction (instr_id "
+      "{}), which needs {} register{}. {} of the {} hold architectural registers the core's {} contexts have already used ({}). A physical register is freed "
+      "only when a newer write of the same architectural register retires, so that count never falls and at most {} can ever be free again ({} free now). The "
+      "register file must hold every architectural register the traces of all {} contexts use, plus the registers one instruction renames.",
+      cpu, REGISTER_FILE_SIZE, champsim::context_slot{cpu, c, std::size(contexts)}.label(), trace, context.ROB.front().instr_id, needed, needed == 1 ? "" : "s",
+      committed, REGISTER_FILE_SIZE, std::size(contexts), fmt::join(held, ", "), REGISTER_FILE_SIZE - committed, free, std::size(contexts))};
 }
 
 long O3_CPU::schedule_instruction()
@@ -729,7 +810,9 @@ long O3_CPU::schedule_instruction_impl(champsim::core_context& c, long capacity)
   // free registers cannot cover. The register shortage stops only this context's
   // walk; with a single context the oldest instruction cannot free a register
   // and only a retiring write would, so it is a config error and throws. With a
-  // sibling, that sibling may retire and free one, so this context just waits.
+  // sibling, that sibling may retire and free one, so this context waits here;
+  // whether it can ever rename again is can_never_rename's question, which
+  // do_phase asks before it gives up on a run.
   int progress{0};
   for (auto rob_it = std::begin(c.ROB); rob_it != std::end(c.ROB) && scheduler_occupancy < capacity; ++rob_it) {
     if (!rob_it->scheduled && rob_it->ready_time <= current_time) {
@@ -737,18 +820,10 @@ long O3_CPU::schedule_instruction_impl(champsim::core_context& c, long capacity)
       // renamed this cycle. An already-scheduled instruction has claimed its
       // registers, so evaluating the gate against it (and breaking when free
       // registers fall below its destination count) wrongly blocks scheduling.
-      // Renaming maps an unmapped source on its first read, so a repeat of it
-      // allocates nothing: count each unmapped source register once.
-      const auto& sources = rob_it->source_registers;
-      unsigned long sources_to_allocate = 0;
-      for (auto src_it = std::begin(sources); src_it != std::end(sources); ++src_it) {
-        if (!c.isAllocated(*src_it) && std::find(std::begin(sources), src_it, *src_it) == src_it) {
-          ++sources_to_allocate;
-        }
-      }
-      if (shared_prf->count_free_registers() < (sources_to_allocate + rob_it->destination_registers.size())) {
+      const auto needed = rename_need(c, *rob_it);
+      if (shared_prf->count_free_registers() < needed) {
         if (rob_it == std::begin(c.ROB) && contexts.size() == 1) {
-          throw_register_file_too_small(*rob_it, sources_to_allocate + rob_it->destination_registers.size());
+          throw_register_file_too_small(*rob_it, needed);
         }
         break;
       }

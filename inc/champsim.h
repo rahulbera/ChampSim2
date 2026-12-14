@@ -46,8 +46,17 @@ struct deadlock : public std::exception {
 struct simulation_knobs {
   // Consecutive no-progress cycles before the run is declared deadlocked.
   int deadlock_cycle{500};
-  // Cycles between livelock IPC checks.
+  // Cycles between livelock IPC checks. On a core with several contexts, also
+  // how long one context may go without retiring while another retires.
   uint64_t livelock_period{10000000};
+};
+
+// One hardware context's current run of ticks without a retirement, for the
+// per-context starvation check in do_phase.
+struct context_stall {
+  long long retired = 0;      // the context's retired count when the run began
+  long long core_retired = 0; // its core's retired count then
+  uint64_t ticks = 0;         // the run's length so far
 };
 
 #ifdef DEBUG_PRINT

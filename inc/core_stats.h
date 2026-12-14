@@ -8,9 +8,13 @@
 #include "event_counter.h"
 #include "instruction.h"
 
-// Counters are charged to the hardware context that caused them and sum to the
-// core totals, except cycles_on_wrong_path (context-cycles); begin_cycles and
-// end_cycles are the core's phase window and are never summed.
+// Counters are charged to the hardware context that caused them, except
+// cycles_on_wrong_path (context-cycles); begin_cycles and end_cycles bound the
+// window the counters cover and are never summed. A context's sim_stats cover
+// the core's whole phase, so they sum to the core totals. With several
+// contexts, a context's roi_stats end when that context retires the phase's
+// length (O3_CPU::record_context_roi), so their windows differ and their
+// counters do not sum to a core total.
 struct cpu_stats {
   std::string name;
   long long begin_instrs = 0;

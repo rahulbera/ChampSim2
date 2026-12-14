@@ -422,6 +422,16 @@ set, the cache order (which is the per-cycle `operate()` order), and the channel
 formula. There are no compile-only configs any more — the configuration layer they
 guarded is gone.
 
+The C++ suite assumes `champsim::defs::max_contexts >= 2` (`inc/defs.h`; 2 as shipped). Many
+cases build a two-context core, and nothing skips them in a `max_contexts = 1` build. When
+this paragraph was written, such a build failed 72 cases in 19 files, each by throwing: the
+core or the key refuses two contexts (`a core supports 1 to 1`, `num_contexts must be
+between 1 and 1`), or a per-context array of one entry is indexed at 1 (`array::at`).
+Separately, `186-module-per-context-isolation` indexes such an array at 1 unchecked and
+crashes, with SIGFPE or SIGSEGV in a case that varies from run to run, which ends a
+whole-suite run; add `-# '~[#186-module-per-context-isolation]'` to see the rest. SKIP
+guards for these cases are a later item.
+
 ### Cleaning / regenerating
 
 - `make clean` — remove only the resolved selection's objects, dependencies and
@@ -523,8 +533,25 @@ Nonpositive native operable periods are errors. The diagnostics are flushed befo
 Each operable prints inside `try`/`catch` (`print_deadlock_diagnostics`): one that
 throws gets a one-line note and the rest still print. The core's printer used to
 throw on real v2 traces, counting dependencies of unrenamed entries whose register
-IDs lie past the 128-entry physical register file. A periodic livelock check
-warns/dies on low IPC.
+IDs lie past the 128-entry physical register file. A periodic livelock check warns/dies on
+low IPC. Neither looks below a core: the deadlock check counts any operable's progress, and
+the livelock check a core's total over its contexts. So on a core with several hardware
+contexts `do_phase` also counts, every tick, how long each context has gone without retiring
+(`context_starved`, `src/champsim.cc`). When that reaches `sim.livelock_period` ticks while
+its core retired, it prints `<phase> CPU N ctx C panic: retired no instruction in
+sim.livelock_period = P cycles, while its core retired R (trace T)` and takes the livelock
+abort above, unless that context can never rename again, which ends in the
+`register_file_size` error instead (see that gotcha). A context that is done by the
+phase-finish rule is skipped, in warmup and simulation alike: one at its trace's EOF, and
+one that has retired its own share of the phase (`-w`, then `-i`), which has ended its
+region of interest and keeps running only so that its siblings are measured under
+contention. A context short of its share is still checked, so a dead context in a
+multi-core run without `-i`, where no context reaches a share, is still named. At 128
+registers the longest run without a retirement measured over 11 two-context pairs at
+`-w 1M -i 3M` was 5,154 cycles, in a context short of its `-i`, so a period
+much below 10,000 can abort a healthy run. The check adds no key and never examines a
+one-context core, so one-context runs, multi-core ones without `-i` included, end as on
+master.
 
 ### Memory hierarchy & core
 
@@ -567,8 +594,9 @@ one DIB (keyed `(asid, ip)`, so two address spaces never share a decoded window)
 per-cycle widths, the L1I/L1D channels, and — with N > 1 contexts — the L1D, L1I and
 L2C translation stash: at most `MSHR_SIZE` entries in total and `MSHR_SIZE / N` per
 address space, counting the tag checks in flight and same-cycle admissions. With one
-context the per-asid count equals the total and the gate is `bf574428`'s start-of-cycle
-size check, not a cap.
+context nothing is counted per address space: the gate is `bf574428`'s start-of-cycle size
+check, so entries in their tag check and entries admitted in the same cycle do not count
+against it (`CACHE::operate`, `src/cache.cc`).
 
 Arbitration: each stage's rule is summarised above `O3_CPU::operate()` (`src/ooo_cpu.cc`)
 — fetch through decode rotate a start and are work-conserving, dispatch runs one owner per
@@ -576,8 +604,62 @@ cycle that yields only when it dispatches nothing, schedule/LSQ/retire rotate un
 shared width or cap, and execute/complete issue by `dispatch_sequence`, the core-wide age
 key stamped at dispatch (with one context every rule reduces to the pre-SMT walk, so the
 `max_contexts == 1` fast paths are byte-identical). `max_contexts = 2` compiles out those
-fast paths and slows a one-context run with identical results; the measured cost is
-recorded in PR #10's description.
+fast paths and slows a one-context run with identical results. That share alone has not
+been timed; pairing a `max_contexts = 1` build of one head against its `max_contexts = 2`
+build would measure it. What has been timed is the whole one-context cost of the SMT work
+against `bf574428`: on feat/smt `6bc907de` (x86-64, fast builds, median KIPS) it was
+−10.7% to −12.5% on sqlite, omnetpp and gcc and −6.8% on mcf.
+
+Region of interest: with several contexts, each context's core statistics (`roi_stats`) are
+copied on the tick that context has retired the phase's `-i` instructions
+(`O3_CPU::record_context_roi`), so its `roi.core.cpuK.ctxC` table holds `-i` plus less than
+one retire width. The context keeps running, so its sibling still sees the contention, and
+the phase ends as before, once every context has reached its count or EOF; its `sim`
+statistics and the `Simulation finished`/`complete` lines cover that whole phase. The
+caches, TLBs and DRAM serve every context, so their statistics stay per core and per cache
+and cover the whole phase, including what a context does after its own region ended. The
+region begins at the common warmup end, as for cores on master, so a context that is faster
+in warmup begins its region past `-w`: beside omnetpp at `-w 1000000`, sqlite has retired
+1,048,459 instructions when the region begins (its `Warmup complete CPU 0 ctx 0` line),
+48,459 past `-w`. Without `-i` no context reaches a length, so every region ends with its
+core. With one context nothing changes, and no statistic was added.
+`test/cpp/src/206-roi-own-completion.cc` pins the rule through `do_phase`.
+
+Register file: shared, first come, first served. A context short of registers waits, since a
+sibling may still retire a write and free one, but it can be stuck for good. Every
+architectural register any context has used holds a committed physical register, and that
+count never falls, so once a context's oldest unrenamed instruction needs more than the file
+minus those registers, it can never rename (`O3_CPU::can_never_rename`). Just before
+`do_phase` would abort (the deadlock and livelock checks, and the per-context progress check
+through them), `throw_if_register_file_too_small` (`src/champsim.cc`) names the first such
+context that has neither retired its phase length nor reached EOF, with the error the
+`register_file_size` gotcha below quotes. A context starved while its sibling keeps running
+but not provably dead ends in the progress check's abort instead (see *Simulation model*). A
+run that can still finish ends in neither unless the progress check fires, which takes a
+context retiring nothing for a whole period while its sibling retires (*Simulation model*
+gives the measured margin). One kind of run that feat/smt finishes without that context
+retiring again could end that way, though no sweep has shown it: a multi-core run without
+`-i` that another core's EOF would end. That is deliberate, since a dead context should not
+end as a silent success. A run whose starved context is already past its own `-i` is not
+stopped, since that context is skipped. feat/smt had neither: there, mcf+mcf at
+`register_file_size` 35, 40 and 41 (`-w 100000 -i 300000`) ran until killed, past 146M
+cycles, with one context stopped at a full ROB and no free register while the other kept
+retiring; here each ends in the named error once the progress check fires.
+
+Fairness: `tools/smt/fairness.py` (`--co CO.toml --standalone A.toml B.toml [--phase NAME]`)
+computes each context's speedup (co-run IPC over standalone IPC), weighted speedup, ANTT and
+harmonic speedup from one co-run statistics document and one standalone document per context
+(the same binary, configuration, trace and `-w`/`-i`, one context alone). It reads the
+co-run's nested `cpu0.ctxC` tables and each standalone's flat `cpu0`, and takes each
+context's instructions and cycles from its own region (above). It refuses, with exit status
+2 and every reason, a standalone count other than the context count, a standalone whose
+trace is not its context's, any `[config]` difference but `ooo_cpu.cpu0.num_contexts`,
+different `-w`, `-i` or trace version, a run without `-i`, a region with no cycles, and a
+co-run context whose region is not its own `-i`. Its numbers carry a window caveat, which it
+prints: a co-run region begins at the common warmup end, later in the faster context's trace
+than the standalone's, and only core statistics are compared, since the cache, TLB and DRAM
+statistics are not split by context. Its test, `test/python/test_smt_fairness.py`, reads
+fixtures trimmed from real runs, needs no binary and runs under `make pytest`.
 
 Branch predictors and BTBs declare a `smt_capability` (`inc/modules.h`): `global_state`
 (process-wide statics; cpu0 and one context only), `single_context` (the default),
@@ -741,7 +823,15 @@ overwrite that one.
   uses it as a cap, not a width: at most that many instructions are scheduled and not
   yet executed, summed over the core's contexts. `max_contexts = 2` builds use it that
   way even with one context, where it schedules the same instructions as the old
-  per-cycle search window, which only a `max_contexts = 1` build still compiles.
+  per-cycle search window, which only a `max_contexts = 1` build still compiles. The cap
+  reads a running count, `O3_CPU::scheduler_occupancy`, which `do_scheduling` and
+  `do_execution` adjust as they set `scheduled` and `executed`; the core never squashes,
+  and retirement corrects the count only for an entry retired unexecuted, which only
+  hand-built test state has. Release and debug builds compare it with the ROB walk
+  `count_scheduled_not_executed()` once per cycle in a `CHAMPSIM_ASSERT`; fast builds
+  never walk. A test that sets either flag on a ROB entry directly must call
+  `recount_scheduler_occupancy()` before the next stage runs, as
+  `test/cpp/src/252-rob-execution-prefix.cc` does.
   `ptw.<name>.max_read`/`max_write` feed `tag_bandwidth`/`fill_bandwidth`; read them as
   widths. Both names came from the JSON and were kept so old configurations still load.
 - **An instruction's register operands change meaning when it is scheduled.**
@@ -770,11 +860,16 @@ overwrite that one.
   architectural register retires. So once the registers held plus what the oldest
   instruction must rename exceed the file, with nothing older in flight, the core can
   never proceed, and the scheduler throws `runtime config: ooo_cpu.cpuN.register_file_size
-  = X is too small for this trace` naming the instruction and the counts — but only with
-  one hardware context: with a sibling, that sibling may retire and free a register, so
-  the context waits instead and the throw is skipped (`src/ooo_cpu.cc`,
-  `schedule_instruction_impl`). A file too small for the contexts together therefore
-  ends in the generic deadlock abort, not in this error. Fast warmup
+  = X is too small for this trace` naming the instruction and the counts. With several
+  hardware contexts the scheduler cannot throw: a sibling may still retire a write and free
+  a register, so a context short of registers waits. Just before `do_phase` aborts,
+  `throw_if_register_file_too_small` (`src/champsim.cc`) instead names a context that can
+  never rename (`O3_CPU::can_never_rename`, `src/ooo_cpu.cc`): `runtime config:
+  ooo_cpu.cpuN.register_file_size = X is too small for these traces: CPU N ctx C (trace T)
+  can never rename its oldest instruction …`, with each context's committed registers. The
+  one-context message and rule are unchanged. A context starved while its sibling keeps
+  running but not provably dead ends in the per-context progress check's abort instead (see
+  *Simulation model*). Fast warmup
   clears every instruction's register operands (`do_init_instruction`), so the RAT is
   empty when measurement starts and the footprint builds during the region of
   interest. "Architectural register" here means a trace register ID, and a v1 trace
@@ -963,12 +1058,15 @@ JSON in ways that matter to a parser:
   empty, so a consumer can always index it. With several contexts a core's
   `roi.core` (and `sim.core`) table nests one sub-table per hardware context
   (`…roi.core.cpu0.ctx1`), and its trace entry becomes a table of per-context
-  paths (`[…trace.cpu0].ctx1`).
+  paths (`[…trace.cpu0].ctx1`). Each context's sub-table covers that context's own
+  region of interest; the cache, TLB and DRAM tables cover the whole phase (see
+  *Hardware contexts (SMT)*).
 - **Only the region of interest is emitted by default.** With a single ROI the
   whole-run section is a byte-identical copy of it, so `sim` is opt-in via
   `--toml-sim-stats`; `[meta].sim_stats` records which, so its absence is never
   ambiguous. (This is *not* `plain_printer`'s rule, which keys the same
-  decision on `NUM_CPUS > 1`.)
+  decision on `NUM_CPUS > 1`.) With several contexts a context's `roi` section
+  ends at its own `-i`, so `--toml-sim-stats` is how to see its whole phase.
 - **Core/cache/legacy ratios are rounded to two decimals with their exact integer operands beside
   them** (`total_miss_latency_cycles` next to `miss_latency`, `total_branches` and
   `total_mispredicts` next to `mpki`), so rounding never loses information —
